@@ -16,3 +16,9 @@
 - **Found by:** first run of test_delay_counter.py.
 - **Cause:** the test set tick/delay and read execute/advance in the same instant, before the simulator updated them.
 - **Fix:** wait 1 ns (`await Timer(1, unit="ns")`) after changing inputs, before reading combinational outputs.
+
+## 4. Echo dropped bit 0 of every byte after the first (design limitation)
+- **Seen:** echo test got b'H\xa4\x90' instead of b'HI!'; each wrong byte was shifted one bit right with the stop bit read as bit 7.
+- **Cause:** one program does both RX and TX, so while it sends its stop bit it isn't watching rx. When the next start bit arrived early, WAIT caught it ~5 ticks late and every sample landed one bit late.
+- **Fix now:** the test pauses 2 bit-times between bytes.
+- **Real fix (planned):** separate RX/TX state machines with FIFOs, so the chip listens while it talks.
