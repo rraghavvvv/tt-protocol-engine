@@ -1,8 +1,9 @@
 `default_nettype none
 
 // The core: clock divider -> delay counter -> program counter -> program memory -> decoder,
-// plus the output shift register (OSR) for sending bytes bit by bit.
-// Instructions so far: JMP, OUT, PULL, SET - each with a delay field.
+// plus the output shift register (OSR) for sending bytes bit by bit,
+// plus the X register, a counter that programs use for loops.
+// Instructions so far: JMP (always / X--), OUT, PULL, SET (pins / X) - each with a delay field.
 module core (
     input  wire        clk,
     input  wire        rst_n,
@@ -17,6 +18,11 @@ module core (
   localparam OP_PULL = 3'b100;
   localparam OP_SET  = 3'b110;
 
+  localparam DEST_PINS   = 3'b000;   // SET's target, bits [9:7]
+  localparam DEST_X      = 3'b001;
+  localparam COND_ALWAYS = 3'b000;   // JMP's condition, bits [9:7]
+  localparam COND_X_DEC  = 3'b001;
+
   // ---- wires between the blocks ----
   wire        tick;      // clock divider: "a tick happens now"
   wire        execute;   // delay counter: first tick of this instruction -> do it
@@ -24,16 +30,22 @@ module core (
   wire [5:0]  pc;        // program counter: current line
   wire [15:0] instr;     // program memory: the instruction on that line
   wire        osr_bit;   // output shift register: the bit at its exit
+  reg  [7:0]  x;         // the X register: a counter for loops
 
   // ---- decoder: split the instruction into its fields ----
   wire [2:0] opcode    = instr[15:13];
   wire [2:0] delay     = instr[12:10];
   wire [5:0] jmp_addr  = instr[5:0];
   wire [4:0] set_value = instr[4:0];
+  wire [2:0] target    = instr[9:7];   // SET: where to write.  JMP: the condition.
   wire       is_jmp    = (opcode == OP_JMP);
   wire       is_out    = (opcode == OP_OUT);
   wire       is_pull   = (opcode == OP_PULL);
   wire       is_set    = (opcode == OP_SET);
+
+  // ---- jump decision: does this JMP actually jump? ----
+  wire jump_taken = is_jmp && ((target == COND_ALWAYS) ||
+                                (target == COND_X_DEC && x != 8'd0));
 
   // ---- the blocks ----
   clk_div u_div (
@@ -48,7 +60,7 @@ module core (
   program_counter u_pc (
       .clk(clk), .rst_n(rst_n),
       .step(advance),         // move only when the instruction is finished
-      .jump(is_jmp),
+      .jump(jump_taken),      // jump only if the condition is true
       .jump_addr(jmp_addr),
       .pc(pc)
   );
@@ -69,12 +81,22 @@ module core (
   always @(posedge clk) begin
     if (!rst_n)
       pins <= 5'd0;
-    else if (execute && is_set)
-      pins <= set_value;          // SET: all five pins
+    else if (execute && is_set && target == DEST_PINS)
+      pins <= set_value;          // SET pins: all five pins
     else if (execute && is_out)
       pins[0] <= osr_bit;         // OUT: only pin 0 gets the bit at the OSR's exit
   end
 
   assign tx = pins[0];
+
+  // ---- the X register ----
+  always @(posedge clk) begin
+    if (!rst_n)
+      x <= 8'd0;
+    else if (execute && is_set && target == DEST_X)
+      x <= {3'b000, set_value};   // SET X, v: load the counter (5-bit value, padded to 8 bits)
+    else if (advance && is_jmp && target == COND_X_DEC)
+      x <= x - 8'd1;              // JMP X--: count down when the instruction finishes
+  end
 
 endmodule
