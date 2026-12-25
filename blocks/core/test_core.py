@@ -1,17 +1,20 @@
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, with_timeout
+from cocotb.triggers import ClockCycles, FallingEdge, with_timeout
 from cocotbext.uart import UartSink, UartSource
 
 CLOCK_NS = 20          # 50 MHz
 DIVISOR = 54           # 50 MHz / 54 / 8 ticks per bit = about 115,741 baud
+MESSAGE = b"Hello, chip!"
 
 
 async def start(dut):
     cocotb.start_soon(Clock(dut.clk, CLOCK_NS, unit="ns").start())
     dut.divisor.value = DIVISOR
-    dut.tx_data.value = 0
     dut.rx.value = 1                  # an idle UART line is high
+    dut.tx_write.value = 0
+    dut.tx_write_data.value = 0
+    dut.rx_read.value = 0
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 3)
     await FallingEdge(dut.clk)
@@ -19,30 +22,29 @@ async def start(dut):
 
 
 async def host(dut):
-    """Plays the host: every time the chip PUSHes a byte, give it back to be sent (echo)."""
+    """Plays the host: move every byte from the RX FIFO into the TX FIFO (echo)."""
     while True:
-        await RisingEdge(dut.clk)
-        if dut.rx_valid.value == 1:
-            byte = int(dut.rx_data.value)
-            dut._log.info(f"chip received {chr(byte)!r}")
-            dut.tx_data.value = byte
+        await FallingEdge(dut.clk)
+        move = (dut.rx_empty.value == 0) and (dut.tx_full.value == 0)
+        dut.rx_read.value = int(move)                       # take the front byte out...
+        dut.tx_write.value = int(move)                      # ...and put it in to be sent
+        dut.tx_write_data.value = dut.rx_read_data.value
 
 
 @cocotb.test()
-async def echoes_real_uart_bytes(dut):
-    """A UART sender talks to the chip's rx pin; a UART receiver must hear the same bytes back on tx."""
+async def echoes_back_to_back_bytes(dut):
+    """Send a whole message with no gaps; it must all come back, in order."""
     await start(dut)
     sender = UartSource(dut.rx, baud=115200, bits=8)
-    await ClockCycles(dut.clk, 20)                  # let tx settle high (idle) first
+    await ClockCycles(dut.clk, 20)                    # let tx settle high (idle) first
     receiver = UartSink(dut.tx, baud=115200, bits=8)
     cocotb.start_soon(host(dut))
 
+    await sender.write(MESSAGE)                       # all 12 bytes, back to back, no pauses
     echoed = b""
-    for letter in b"HI!":
-        await sender.write(bytes([letter]))        # send one byte into the chip
-        got = await with_timeout(receiver.read(1), 1, "ms")
-        dut._log.info(f"receiver got {got!r}")
-        echoed += got
-        await ClockCycles(dut.clk, 2 * 8 * DIVISOR)  # pause 2 bit-times: the chip must finish its stop bit first
-    assert echoed == b"HI!", f"expected b'HI!' echoed back, got {echoed!r}"
-    dut._log.info("the chip received 'HI!' and sent it back correctly")
+    while len(echoed) < len(MESSAGE):
+        echoed += await with_timeout(receiver.read(1), 2, "ms")
+    dut._log.info(f"sent {MESSAGE!r}, got back {echoed!r}")
+
+    assert echoed == MESSAGE, f"expected {MESSAGE!r}, got {echoed!r}"
+    dut._log.info("listened and talked at the same time: every byte came back")

@@ -22,3 +22,5 @@
 - **Cause:** one program does both RX and TX, so while it sends its stop bit it isn't watching rx. When the next start bit arrived early, WAIT caught it ~5 ticks late and every sample landed one bit late.
 - **Fix now:** the test pauses 2 bit-times between bytes.
 - **Real fix (planned):** separate RX/TX state machines with FIFOs, so the chip listens while it talks.
+
+- **Real fix (done):** split the core into two state machines (receive + send) with RX/TX FIFOs and blocking PULL/PUSH. The echo test now sends "Hello, chip!" back to back with no pauses and every byte comes back.

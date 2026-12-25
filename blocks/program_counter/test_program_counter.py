@@ -5,15 +5,16 @@ from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge
 
 
-async def start(dut):
+async def start(dut, start_addr=0):
     cocotb.start_soon(Clock(dut.clk, 20, unit="ns").start())  # 50 MHz
+    dut.start_addr.value = start_addr
     dut.step.value = 0
     dut.jump.value = 0
     dut.jump_addr.value = 0
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 2)
     await FallingEdge(dut.clk)
-    assert dut.pc.value == 0, "PC must be 0 after reset"
+    assert dut.pc.value == start_addr, f"PC must be {start_addr} after reset"
     dut.rst_n.value = 1
 
 
@@ -67,3 +68,11 @@ async def random_against_model(dut):
         )
 
     dut._log.info("1000 random clocks: hardware matched the model every time")
+
+
+@cocotb.test()
+async def resets_to_start_address(dut):
+    """A second program starting at line 16: reset must put the PC there."""
+    await start(dut, start_addr=16)
+    assert await one_clock(dut, step=1) == 17, "next after starting at 16 should be 17"
+    dut._log.info("reset went to line 16, then counted on from there")

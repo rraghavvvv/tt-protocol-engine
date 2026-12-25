@@ -36,6 +36,7 @@ module core_v0 (
 
   program_counter u_pc (
       .clk(clk), .rst_n(rst_n),
+      .start_addr(6'd0),      // this program starts on line 0
       .step(tick),            // move only on the divider's tick
       .jump(is_jmp),          // JMP: go to jmp_addr instead of the next line
       .jump_addr(jmp_addr),

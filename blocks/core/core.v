@@ -1,138 +1,85 @@
 `default_nettype none
 
-// The core: clock divider -> delay counter -> program counter -> program memory -> decoder,
-// plus the output shift register (OSR) for sending bytes bit by bit,
-// plus the X register, a counter that programs use for loops,
-// plus the input shift register (ISR) for receiving bytes bit by bit.
-// Instructions so far: JMP (always / X--), WAIT, IN, OUT, PUSH, PULL, SET (pins / X).
+// The core: one clock divider, one program memory, two state machines and two FIFOs.
+//
+//   host --write--> [TX FIFO] --PULL--> state machine 1 (send)    --> tx pin
+//   rx pin --> state machine 0 (receive) --PUSH--> [RX FIFO] --read--> host
+//
+// Each state machine runs its own program, so the chip listens and talks at the same time.
 module core (
     input  wire        clk,
     input  wire        rst_n,
-    input  wire [15:0] divisor,   // one tick every N clocks
-    input  wire [7:0]  tx_data,   // the byte PULL takes in (a stand-in for the TX FIFO, for now)
-    input  wire        rx,        // the UART receive line (an input pin)
-    output reg  [7:0]  rx_data,   // the byte PUSH hands out (a stand-in for the RX FIFO, for now)
-    output reg         rx_valid,  // 1 for one clock when PUSH puts a new byte in rx_data
-    output reg  [4:0]  pins,      // the output pins
-    output wire        tx         // pin 0, given its own name: the UART transmit line
+    input  wire [15:0] divisor,        // one tick every N clocks (shared by both machines)
+    // the pins
+    input  wire        rx,             // UART receive line
+    output wire        tx,             // UART transmit line
+    // the host's side of the TX FIFO
+    input  wire        tx_write,       // 1 = add tx_write_data to the TX FIFO this clock
+    input  wire [7:0]  tx_write_data,
+    output wire        tx_full,        // 1 = TX FIFO has no room
+    // the host's side of the RX FIFO
+    input  wire        rx_read,        // 1 = remove the front byte of the RX FIFO this clock
+    output wire [7:0]  rx_read_data,   // the RX FIFO's front byte
+    output wire        rx_empty        // 1 = nothing received yet
 );
 
-  localparam OP_JMP  = 3'b000;
-  localparam OP_WAIT = 3'b001;
-  localparam OP_IN   = 3'b010;
-  localparam OP_OUT  = 3'b011;
-  localparam OP_PP   = 3'b100;   // PUSH or PULL
-  localparam OP_SET  = 3'b110;
+  localparam RX_START = 6'd0;    // where each program begins in the memory
+  localparam TX_START = 6'd16;
 
-  localparam DEST_PINS   = 3'b000;   // SET's target, bits [9:7]
-  localparam DEST_X      = 3'b001;
-  localparam COND_ALWAYS = 3'b000;   // JMP's condition, bits [9:7]
-  localparam COND_X_DEC  = 3'b001;
-  localparam PP_PULL     = 3'b000;   // PUSH/PULL's choice, bits [9:7]
-  localparam PP_PUSH     = 3'b001;
+  wire        tick;
 
-  // ---- wires between the blocks ----
-  wire        tick;      // clock divider: "a tick happens now"
-  wire        execute;   // delay counter: first tick of this instruction -> do it
-  wire        advance;   // delay counter: last tick of this instruction  -> move on
-  wire [5:0]  pc;        // program counter: current line
-  wire [15:0] instr;     // program memory: the instruction on that line
-  wire        osr_bit;   // output shift register: the bit at its exit
-  reg  [7:0]  x;         // the X register: a counter for loops
-  wire [7:0]  isr;       // input shift register: the bits received so far
+  wire [5:0]  rx_pc,    tx_pc;       // each machine's current line
+  wire [15:0] rx_instr, tx_instr;    // ...and the instruction on it
+  wire [4:0]  rx_pins,  tx_pins;     // each machine's output pins
 
-  // ---- decoder: split the instruction into its fields ----
-  wire [2:0] opcode    = instr[15:13];
-  wire [2:0] delay     = instr[12:10];
-  wire [5:0] jmp_addr  = instr[5:0];
-  wire [4:0] set_value = instr[4:0];
-  wire [2:0] target    = instr[9:7];   // SET: where to write.  JMP: the condition.
-  wire       is_jmp    = (opcode == OP_JMP);
-  wire       is_wait   = (opcode == OP_WAIT);
-  wire       is_in     = (opcode == OP_IN);
-  wire       is_out    = (opcode == OP_OUT);
-  wire       is_pull   = (opcode == OP_PP) && (target == PP_PULL);
-  wire       is_push   = (opcode == OP_PP) && (target == PP_PUSH);
-  wire       is_set    = (opcode == OP_SET);
+  wire        rx_push;               // receive machine -> RX FIFO
+  wire [7:0]  rx_push_data;
+  wire        rx_fifo_full;
 
-  // ---- jump decision: does this JMP actually jump? ----
-  wire jump_taken = is_jmp && ((target == COND_ALWAYS) ||
-                               (target == COND_X_DEC && x != 8'd0));
+  wire        tx_pull;               // TX FIFO -> send machine
+  wire [7:0]  tx_pull_data;
+  wire        tx_fifo_empty;
 
-  // ---- WAIT: freeze the instruction until the rx pin has the value we want ----
-  wire stalled = is_wait && (rx != set_value[0]);
-
-  // ---- the blocks ----
   clk_div u_div (
       .clk(clk), .rst_n(rst_n), .divisor(divisor), .tick(tick)
   );
 
-  delay_counter u_delay (
-      .clk(clk), .rst_n(rst_n), .tick(tick && !stalled), .delay(delay),   // no ticks while WAIT is waiting
-      .execute(execute), .advance(advance)
+  // One memory, read in two places at once: a copy of the ROM per machine.
+  program_rom u_rom_rx (.addr(rx_pc), .instr(rx_instr));
+  program_rom u_rom_tx (.addr(tx_pc), .instr(tx_instr));
+
+  // ---- state machine 0: receive ----
+  state_machine u_sm_rx (
+      .clk(clk), .rst_n(rst_n), .tick(tick), .start_addr(RX_START),
+      .pc(rx_pc), .instr(rx_instr),
+      .pin_in(rx), .pins(rx_pins),
+      .pull_data(8'd0), .pull_empty(1'b1), .pull(),               // never PULLs
+      .push_data(rx_push_data), .push_full(rx_fifo_full), .push(rx_push)
   );
 
-  program_counter u_pc (
+  fifo u_rx_fifo (
       .clk(clk), .rst_n(rst_n),
-      .step(advance),         // move only when the instruction is finished
-      .jump(jump_taken),      // jump only if the condition is true
-      .jump_addr(jmp_addr),
-      .pc(pc)
+      .write(rx_push), .write_data(rx_push_data),
+      .read(rx_read), .read_data(rx_read_data),
+      .empty(rx_empty), .full(rx_fifo_full)
   );
 
-  program_rom u_rom (
-      .addr(pc), .instr(instr)
-  );
-
-  output_shift u_osr (
+  // ---- state machine 1: send ----
+  fifo u_tx_fifo (
       .clk(clk), .rst_n(rst_n),
-      .load(execute && is_pull),    // PULL: take in the next byte
-      .load_data(tx_data),
-      .shift(execute && is_out),    // OUT: after using the exit bit, step everyone right
-      .out_bit(osr_bit)
+      .write(tx_write), .write_data(tx_write_data),
+      .read(tx_pull), .read_data(tx_pull_data),
+      .empty(tx_fifo_empty), .full(tx_full)
   );
 
-  input_shift u_isr (
-      .clk(clk), .rst_n(rst_n),
-      .shift(execute && is_in),     // IN: take one bit from the rx pin
-      .in_bit(rx),
-      .isr(isr)
+  state_machine u_sm_tx (
+      .clk(clk), .rst_n(rst_n), .tick(tick), .start_addr(TX_START),
+      .pc(tx_pc), .instr(tx_instr),
+      .pin_in(1'b1), .pins(tx_pins),                              // never reads a pin
+      .pull_data(tx_pull_data), .pull_empty(tx_fifo_empty), .pull(tx_pull),
+      .push_data(), .push_full(1'b1), .push()                     // never PUSHes
   );
 
-  // ---- execute SET and OUT once, on the instruction's first tick ----
-  always @(posedge clk) begin
-    if (!rst_n)
-      pins <= 5'd0;
-    else if (execute && is_set && target == DEST_PINS)
-      pins <= set_value;          // SET pins: all five pins
-    else if (execute && is_out)
-      pins[0] <= osr_bit;         // OUT: only pin 0 gets the bit at the OSR's exit
-  end
-
-  assign tx = pins[0];
-
-  // ---- the X register ----
-  always @(posedge clk) begin
-    if (!rst_n)
-      x <= 8'd0;
-    else if (execute && is_set && target == DEST_X)
-      x <= {3'b000, set_value};   // SET X, v: load the counter (5-bit value, padded to 8 bits)
-    else if (advance && is_jmp && target == COND_X_DEC)
-      x <= x - 8'd1;              // JMP X--: count down when the instruction finishes
-  end
-
-  // ---- PUSH: hand the received byte to the host ----
-  always @(posedge clk) begin
-    if (!rst_n) begin
-      rx_data  <= 8'd0;
-      rx_valid <= 1'b0;
-    end else begin
-      rx_valid <= 1'b0;             // normally 0...
-      if (execute && is_push) begin
-        rx_data  <= isr;            // ...copy the byte out
-        rx_valid <= 1'b1;           // ...and flag it for exactly one clock
-      end
-    end
-  end
+  assign tx = tx_pins[0];
 
 endmodule
