@@ -275,6 +275,49 @@ async def i2c_wrong_address_gets_nack(dut):
     assert acks == 1, "an address nobody owns must not be acknowledged"
 
 
+# Auto-baud: the chip MEASURES how long a bit lasts on a line whose speed nobody told it,
+# then the host loads the UART at exactly that speed. The other side starts by sending 'U'
+# (0x55): its start bit (0) is followed by a 1, so the first low pulse is exactly one bit long.
+AUTOBAUD = [0x2001,   # 40: WAIT 1, pin 0        line idle (high)
+            0x2000,   # 41: WAIT 0, pin 0        start bit begins
+            0xE000,   # 42: MEASURE pin 0, 0     count ticks while the line stays low
+            0x8100,   # 43: PUSH MLO             result, low byte  -> host
+            0x8180,   # 44: PUSH MHI             result, high byte -> host
+            0x002D]   # 45: JMP 45               done: wait here
+
+
+async def measure_bit(host, line):
+    """Run AUTOBAUD on machine 0 (divisor 1: 1 tick = 1 clock) while 'U' arrives; return clocks per bit."""
+    await command(host, WRITE_REG, CTRL, 0)                         # stop (and reset) both machines
+    await command(host, WRITE_PROG, 40, *words_to_bytes(AUTOBAUD))
+    await command(host, WRITE_REG, DIV_LO, 1, DIV_HI, 0, START0, 40, BASE0, 0, OWNER, 0)
+    await command(host, WRITE_REG, CTRL, 0b01)
+    await line.write(b"U")
+    lo, hi = await read_rx(host, 2)
+    return hi << 8 | lo
+
+
+@cocotb.test(skip=GATE_LEVEL)
+async def auto_baud(dut):
+    """For speeds the chip was never told: measure one bit, set the divisor from it, then talk at that speed."""
+    host = await start(dut)
+    for baud in [9600, 57600, 250000]:
+        line = UartSource(dut.ext0, baud=baud, bits=8)
+        clocks = await measure_bit(host, line)
+        divisor = round(clocks / 8)                                # the UART programs use 8 ticks per bit
+        dut._log.info(f"{baud} baud: one bit = {clocks} clocks (ideal {50e6 / baud:.1f}) -> divisor {divisor}")
+        assert abs(clocks - 50e6 / baud) <= 4, "the measured bit length should be within a few clocks"
+        await line.wait()                                          # let the rest of the 'U' finish first
+
+        await command(host, WRITE_REG, CTRL, 0)
+        receiver = UartSink(dut.p1, baud=baud, bits=8)
+        await load_uart(host, divisor)
+        cocotb.start_soon(line.write(b"ok"))
+        await echo_bytes(host, 2)
+        got = await receive(receiver, 2, ms=3)
+        assert got == b"ok", f"{baud} baud: expected b'ok', got {got!r}"
+
+
 @cocotb.test(skip=GATE_LEVEL)
 async def echo_back_to_back(dut):
     """A UART sender fires a whole sentence; the host echoes every byte. (RTL only: long.)"""

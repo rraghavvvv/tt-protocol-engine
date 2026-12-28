@@ -37,6 +37,7 @@ module state_machine (
   localparam OP_OUT  = 3'b011;
   localparam OP_PP   = 3'b100;     // PUSH or PULL
   localparam OP_SET  = 3'b110;
+  localparam OP_MEAS = 3'b111;     // MEASURE
 
   localparam DEST_PINS    = 3'b000;  // SET / OUT target, bits [9:7]
   localparam DEST_X       = 3'b001;  // SET only
@@ -48,13 +49,17 @@ module state_machine (
   localparam COND_X_DEC   = 3'b001;  //   X != 0 (then X = X - 1)
   localparam COND_TX_DATA = 3'b011;  //   the TX FIFO has a byte waiting (a PULL would not wait)
   localparam PP_PULL      = 3'b000;  // PUSH/PULL's choice, bits [9:7]
-  localparam PP_PUSH      = 3'b001;
+  localparam PP_PUSH      = 3'b001;  //   push the ISR
+  localparam PP_PUSH_MLO  = 3'b010;  //   push the last MEASURE result, low byte
+  localparam PP_PUSH_MHI  = 3'b011;  //   push the last MEASURE result, high byte
 
   wire        execute;   // delay counter: first tick of this instruction -> do it
   wire        advance;   // delay counter: last tick of this instruction  -> move on
   wire        osr_bit;   // output shift register: the bit at its exit
   wire [7:0]  isr;       // input shift register: the bits received so far
   reg  [7:0]  x;         // the X register: a counter for loops
+  reg  [15:0] count;     // MEASURE: counting now
+  reg  [15:0] measured;  // MEASURE: the last finished measurement
 
   // ---- decoder: split the instruction into its fields ----
   wire [2:0] opcode    = instr[15:13];
@@ -68,7 +73,8 @@ module state_machine (
   wire       is_in     = (opcode == OP_IN);
   wire       is_out    = (opcode == OP_OUT);
   wire       is_pull   = (opcode == OP_PP) && (target == PP_PULL);
-  wire       is_push   = (opcode == OP_PP) && (target == PP_PUSH);
+  wire       is_push   = (opcode == OP_PP) && (target == PP_PUSH || target == PP_PUSH_MLO || target == PP_PUSH_MHI);
+  wire       is_meas   = (opcode == OP_MEAS);
   wire       is_set    = (opcode == OP_SET);
 
   wire pin_bit = pins_in[pin_sel];     // the pin that WAIT and IN look at
@@ -81,7 +87,8 @@ module state_machine (
   // ---- stall: freeze this instruction until it is allowed to happen ----
   wire stalled = (is_wait && (pin_bit != instr[0]))     // WAIT: pin not there yet
               || (is_pull && pull_empty)                // PULL: nothing to take
-              || (is_push && push_full);                // PUSH: no room
+              || (is_push && push_full)                 // PUSH: no room
+              || (is_meas && (pin_bit == instr[0]));    // MEASURE: pin still at v, keep counting
 
   // ---- the blocks ----
   delay_counter u_delay (
@@ -113,7 +120,25 @@ module state_machine (
   // ---- FIFO handshakes: one-clock pulses, only when the instruction really runs ----
   assign pull      = execute && is_pull;
   assign push      = execute && is_push;
-  assign push_data = isr;
+  assign push_data = (target == PP_PUSH_MLO) ? measured[7:0]
+                   : (target == PP_PUSH_MHI) ? measured[15:8]
+                   : isr;
+
+  // ---- MEASURE pin p, v: count ticks while pin p == v; when it changes, keep the count ----
+  // The count starts at 0 when the machine arrives at MEASURE and stops at 65535 (no wrap).
+  // PUSH MLO / PUSH MHI hand the result to the host. Uses: auto-baud, pulse widths, timeouts.
+  always @(posedge clk) begin
+    if (!rst_n || !is_meas || advance)
+      count <= 16'd0;
+    else if (tick && count != 16'hFFFF)
+      count <= count + 16'd1;
+  end
+  always @(posedge clk) begin
+    if (!rst_n)
+      measured <= 16'd0;
+    else if (execute && is_meas)
+      measured <= count;
+  end
 
   // ---- pin values: SET pins (pins 0-4 at once), SET pin (one pin), OUT pins (one pin) ----
   always @(posedge clk) begin
