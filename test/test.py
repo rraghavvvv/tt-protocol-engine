@@ -12,6 +12,7 @@ from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, with_timeout
 from cocotbext.spi import SpiBus, SpiConfig, SpiMaster
 from cocotbext.spi.devices.generic import SpiSlaveLoopback
+from cocotbext.i2c import I2cMemory
 from cocotbext.uart import UartSink, UartSource
 
 GATE_LEVEL = os.environ.get("GATES") == "yes"     # long tests are skipped on the (slow) gate-level run
@@ -206,6 +207,72 @@ async def spi_controller_mode0(dut):
                   f"device holds {last:#04x}")
     assert replies == [0x00] + sent[:2], f"device answers 0 first, then each byte one frame later: {replies}"
     assert last == sent[2], "the device should have received the last byte too"
+
+
+# I2C controller (write), 100 kHz, biggest bit first. Both pins are open drain:
+# their values stay 0 and the program only switches directions (1 = pull low, 0 = let go).
+# Its pins: 0 = SCL, 1 = SDA. The host sends each byte INVERTED (~byte), so that
+# "OUT pindirs" pulls SDA low for a 0 bit and lets it go for a 1 bit.
+I2C_WRITE = [0xC000,   # 16: SET pins, 0              both values 0 (open drain: we only ever pull low)
+             0xC100,   # 17: SET pindirs, 0           let go of SCL and SDA: pull-ups make both high (idle)
+             0x8000,   # 18: PULL                     wait for the first byte (address + read/write)
+             0xCE11,   # 19: SET pindir 1, 1 [3]      START: SDA goes low while SCL is high
+             0xCE01,   # 20: SET pindir 0, 1 [3]      SCL low
+             0xC087,   # 21: SET X, 7                 8 bits
+             0x6491,   # 22: OUT pindirs, pin 1 [1]   SDA = next bit (data comes inverted: 0 = let go = 1)
+             0xC200,   # 23: SET pindir 0, 0          let go of SCL...
+             0x2C01,   # 24: WAIT 1, pin 0 [3]        ...and wait until it is REALLY high (clock stretching)
+             0xC201,   # 25: SET pindir 0, 1          SCL low
+             0x0096,   # 26: JMP X--, 22
+             0xC610,   # 27: SET pindir 1, 0 [1]      let go of SDA: the device answers ACK
+             0xC200,   # 28: SET pindir 0, 0          SCL high
+             0x2401,   # 29: WAIT 1, pin 0 [1]
+             0x4011,   # 30: IN pin 1                 read ACK (0 = the device said yes)
+             0xC601,   # 31: SET pindir 0, 1 [1]      SCL low
+             0x01A6,   # 32: JMP TXDATA, 38           another byte waiting? send it
+             0xCE11,   # 33: SET pindir 1, 1 [3]      STOP: SDA low...
+             0xCE00,   # 34: SET pindir 0, 0 [3]      ...SCL high...
+             0xCE10,   # 35: SET pindir 1, 0 [3]      ...then SDA high while SCL is high
+             0x8080,   # 36: PUSH                     the ACK bits -> host
+             0x0012,   # 37: JMP 18                   next transaction
+             0x8000,   # 38: PULL                     take the next byte
+             0x0015]   # 39: JMP 21                   and send it
+
+
+async def load_i2c(host):
+    """I2C on real pins 2 (SCL) and 3 (SDA), machine 1, 100 kHz."""
+    await command(host, WRITE_PROG, 16, *words_to_bytes(I2C_WRITE))
+    await command(host, WRITE_REG, DIV_LO, 56, DIV_HI, 0,         # 9 ticks per SCL period: 100 kHz
+                  START1, 16, BASE1, 2, OWNER, 0b0000_1100,      # machine 1 owns pins 2 and 3
+                  SMCFG, 0b1011)                                 # machine 1: both FIFOs, biggest bit first
+    await command(host, WRITE_REG, CTRL, 0b10)
+
+
+@cocotb.test()
+async def i2c_controller_writes_memory(dut):
+    """The chip becomes an I2C controller and writes 2 bytes into an I2C memory chip model (address 0x50)."""
+    host = await start(dut)
+    memory = I2cMemory(sda=dut.p3, sda_o=dut.ext3, scl=dut.p2, scl_o=dut.ext2, addr=0x50, size=256)
+    await load_i2c(host)
+    transaction = [0x50 << 1 | 0, 0x10, 0xDE, 0xAD]     # device 0x50 + write, memory address 0x10, data
+    await command(host, WRITE_TX, *[~b & 0xFF for b in transaction])   # sent inverted (see I2C_WRITE)
+    acks = (await read_rx(host, 1))[0] & 0b1111          # one ACK bit per byte, newest at bit 0
+    stored = memory.read_mem(0x10, 2)
+    dut._log.info(f"I2C: ACK bits {acks:04b} (0 = yes); memory at 0x10 now holds {stored.hex()}")
+    assert acks == 0, f"every byte should be acknowledged, got {acks:04b}"
+    assert stored == bytes([0xDE, 0xAD]), f"memory should hold de ad, got {stored.hex()}"
+
+
+@cocotb.test()
+async def i2c_wrong_address_gets_nack(dut):
+    """Nobody lives at address 0x51: the chip must see NO acknowledge, and report it to the host."""
+    host = await start(dut)
+    I2cMemory(sda=dut.p3, sda_o=dut.ext3, scl=dut.p2, scl_o=dut.ext2, addr=0x50, size=256)
+    await load_i2c(host)
+    await command(host, WRITE_TX, ~(0x51 << 1) & 0xFF)
+    acks = (await read_rx(host, 1))[0] & 0b1
+    dut._log.info(f"I2C to empty address 0x51: ACK bit = {acks} (1 = nobody answered)")
+    assert acks == 1, "an address nobody owns must not be acknowledged"
 
 
 @cocotb.test(skip=GATE_LEVEL)

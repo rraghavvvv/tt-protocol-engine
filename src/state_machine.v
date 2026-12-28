@@ -45,7 +45,8 @@ module state_machine (
   localparam DEST_PINDIR  = 3'b100;  // SET: ONE pin's direction (pin in [6:4], value in bit 0)
   localparam OUT_PINDIRS  = 3'b001;
   localparam COND_ALWAYS  = 3'b000;  // JMP's condition, bits [9:7]
-  localparam COND_X_DEC   = 3'b001;
+  localparam COND_X_DEC   = 3'b001;  //   X != 0 (then X = X - 1)
+  localparam COND_TX_DATA = 3'b011;  //   the TX FIFO has a byte waiting (a PULL would not wait)
   localparam PP_PULL      = 3'b000;  // PUSH/PULL's choice, bits [9:7]
   localparam PP_PUSH      = 3'b001;
 
@@ -74,7 +75,8 @@ module state_machine (
 
   // ---- jump decision ----
   wire jump_taken = is_jmp && ((target == COND_ALWAYS) ||
-                               (target == COND_X_DEC && x != 8'd0));
+                               (target == COND_X_DEC   && x != 8'd0) ||
+                               (target == COND_TX_DATA && !pull_empty));
 
   // ---- stall: freeze this instruction until it is allowed to happen ----
   wire stalled = (is_wait && (pin_bit != instr[0]))     // WAIT: pin not there yet
