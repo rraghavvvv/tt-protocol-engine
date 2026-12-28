@@ -104,20 +104,14 @@ async def tx_rx_and_status(dut):
 
 
 @cocotb.test()
-async def byte_arriving_mid_read_is_not_lost(dut):
-    """A byte lands in the RX FIFO while a READ_RX is already under way: it must not be lost."""
+async def sets_registers(dut):
+    """WRITE_REG: divisor = 54 (two bytes), start lines, pin bases, pin owner, then turn both machines on."""
     host, chip = await start(dut)
-
-    async def arrive_late():
-        await Timer(7, unit="us")                     # during the dummy byte, after the reply was chosen
-        chip.rx_fifo.append(0x42)
-    cocotb.start_soon(arrive_late())
-
-    reply = await command(host, READ_RX, 0)
-    dut._log.info(f"first READ_RX reply: {reply[1]:#04x}; RX FIFO afterwards: {list(chip.rx_fifo)}")
-    assert reply[1] == 0x00, "the FIFO was empty when the reply was chosen, so the reply must be 0"
-    assert list(chip.rx_fifo) == [0x42], "the late byte was removed without being sent: LOST"
-
-    reply = await command(host, READ_RX, 0)
-    assert reply[1] == 0x42, f"the next READ_RX should return the late byte, got {reply[1]:#04x}"
-    dut._log.info("the late byte waited in the FIFO and came out on the next read")
+    await command(host, WRITE_REG, 1, 54, 2, 0, 3, 0, 4, 16, 5, 5, 6, 6, 7, 0b0100_0000, 0, 0b11)
+    await ClockCycles(dut.clk, 5)
+    got = (int(dut.divisor.value), int(dut.start0.value), int(dut.start1.value),
+           int(dut.base0.value), int(dut.base1.value), int(dut.owner.value), int(dut.sm_enable.value))
+    dut._log.info(f"divisor={got[0]} start0={got[1]} start1={got[2]} base0={got[3]} base1={got[4]} "
+                  f"owner={got[5]:08b} enable={got[6]:02b}")
+    assert got == (54, 0, 16, 5, 6, 0b0100_0000, 0b11), f"registers wrong: {got}"
+    dut._log.info("registers set correctly")

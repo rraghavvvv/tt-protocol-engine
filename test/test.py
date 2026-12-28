@@ -1,27 +1,41 @@
 # SPDX-FileCopyrightText: © 2026 Raghav Dhariya, Nirupam Pal
 # SPDX-License-Identifier: Apache-2.0
 #
-# Whole-chip test, through the real pins only. GitHub runs it twice:
+# Whole-chip tests, through the real pins only. GitHub runs them twice:
 #   "test" job    : on the Verilog (RTL)
 #   "gl_test" job : on the gate-level netlist (the real cells after synthesis)
+
+import os
 
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, with_timeout
 from cocotbext.spi import SpiBus, SpiConfig, SpiMaster
-from cocotbext.uart import UartSink
+from cocotbext.uart import UartSink, UartSource
+
+GATE_LEVEL = os.environ.get("GATES") == "yes"     # long tests are skipped on the (slow) gate-level run
 
 WRITE_PROG, WRITE_REG, WRITE_TX, READ_RX, STATUS = 0x01, 0x02, 0x03, 0x04, 0x05
+CTRL, DIV_LO, DIV_HI, START0, START1, BASE0, BASE1, OWNER = range(8)   # register numbers
 
 # The UART programs, as machine code. The chip starts empty; the host loads these.
-RECEIVE = [0x2000, 0xDC87, 0x0803, 0x4001, 0x1883, 0x8080, 0x0000]           # lines 0-6
-SEND    = [0xC001, 0x8000, 0xC087, 0xDC00, 0x7801, 0x0094, 0xDC01, 0x0011]   # lines 16-23
+RECEIVE = [0x2000, 0xDC87, 0x0803, 0x4001, 0x1883, 0x8080, 0x0000]           # lines 0-6, pin 0 = rx
+SEND = [0xC001,   # 16: SET pins, 1        value first: idle high...
+        0xC101,   # 17: SET pindirs, 1     ...then start driving pin 0
+        0x8000,   # 18: PULL
+        0xC087,   # 19: SET X, 7
+        0xDC00,   # 20: SET pins, 0 [7]    start bit
+        0x7801,   # 21: OUT pins, 1 [6]
+        0x0095,   # 22: JMP X--, 21
+        0xDC01,   # 23: SET pins, 1 [7]    stop bit
+        0x0012]   # 24: JMP 18
 
 
 async def start(dut):
     cocotb.start_soon(Clock(dut.clk, 20, unit="ns").start())   # 50 MHz
     dut.ena.value = 1
-    dut.rx.value = 1
+    for n in range(8):
+        getattr(dut, f"ext{n}").value = 1                       # nobody outside pulls any pin low
     dut.rst_n.value = 0
     host = SpiMaster(SpiBus.from_entity(dut, cs_name="cs_n"),
                      SpiConfig(sclk_freq=4e6, cpol=False, cpha=False, msb_first=True,
@@ -30,6 +44,7 @@ async def start(dut):
     await FallingEdge(dut.clk)
     dut.rst_n.value = 1
     await ClockCycles(dut.clk, 5)
+    assert int(dut.uio_oe.value) == 0, "after reset the chip must not drive any protocol pin"
     return host
 
 
@@ -45,24 +60,45 @@ def words_to_bytes(words):
     return out
 
 
-async def load_uart(host, divisor):
+async def load_uart(host, divisor, rx_pin=0, tx_pin=1):
+    """Load both UART programs and put rx / tx on any real pins we like."""
     await command(host, WRITE_PROG, 0, *words_to_bytes(RECEIVE))
     await command(host, WRITE_PROG, 16, *words_to_bytes(SEND))
-    await command(host, WRITE_REG, 1, divisor & 0xFF, 2, divisor >> 8, 3, 0, 4, 16)
-    await command(host, WRITE_REG, 0, 0b11)                     # run both state machines
+    await command(host, WRITE_REG, DIV_LO, divisor & 0xFF, DIV_HI, divisor >> 8,
+                  START0, 0, START1, 16,
+                  BASE0, rx_pin, BASE1, tx_pin, OWNER, 1 << tx_pin)
+    await command(host, WRITE_REG, CTRL, 0b11)                  # run both state machines
+
+
+async def echo_bytes(host, how_many):
+    """The host's main loop: move every received byte back out."""
+    moved = 0
+    for _ in range(2000):
+        reply = await command(host, READ_RX, 0)
+        if reply[1] != 0:                                       # 0 = nothing received yet
+            await command(host, WRITE_TX, reply[1])
+            moved += 1
+        if moved == how_many:
+            return
+    assert False, f"host only received {moved} of {how_many} bytes"
+
+
+async def receive(receiver, how_many, ms=1):
+    got = b""
+    while len(got) < how_many:
+        got += await with_timeout(receiver.read(1), ms, "ms")
+    return got
 
 
 @cocotb.test()
 async def chip_loads_uart_and_sends(dut):
-    """The host loads the UART programs over SPI; the chip then sends 'Hi!' on uio[1]."""
+    """The host loads the UART programs over SPI; the chip then sends 'Hi!' on pin 1."""
     host = await start(dut)
-    receiver = UartSink(dut.tx, baud=115200, bits=8)
+    receiver = UartSink(dut.p1, baud=115200, bits=8)
     await load_uart(host, divisor=54)
     await command(host, WRITE_TX, *b"Hi!")
-    got = b""
-    while len(got) < 3:
-        got += await with_timeout(receiver.read(1), 1, "ms")
-    dut._log.info(f"UART receiver on uio[1] got {got!r}")
+    got = await receive(receiver, 3)
+    dut._log.info(f"UART receiver on pin 1 got {got!r}")
     assert got == b"Hi!", f"expected b'Hi!', got {got!r}"
 
 
@@ -70,11 +106,63 @@ async def chip_loads_uart_and_sends(dut):
 async def chip_runs_at_double_speed(dut):
     """Same programs, divisor 27: the chip must talk at 230400 baud."""
     host = await start(dut)
-    receiver = UartSink(dut.tx, baud=230400, bits=8)
+    receiver = UartSink(dut.p1, baud=230400, bits=8)
     await load_uart(host, divisor=27)
     await command(host, WRITE_TX, *b"fast")
-    got = b""
-    while len(got) < 4:
-        got += await with_timeout(receiver.read(1), 1, "ms")
+    got = await receive(receiver, 4)
     dut._log.info(f"divisor 27: UART receiver at 230400 baud got {got!r}")
     assert got == b"fast", f"expected b'fast', got {got!r}"
+
+
+@cocotb.test()
+async def same_programs_on_other_pins(dut):
+    """Same programs, new pin bases: rx on pin 5, tx on pin 6. Nothing else changes."""
+    host = await start(dut)
+    receiver = UartSink(dut.p6, baud=115200, bits=8)
+    sender = UartSource(dut.ext5, baud=115200, bits=8)
+    await load_uart(host, divisor=54, rx_pin=5, tx_pin=6)
+    cocotb.start_soon(sender.write(b"OK"))
+    await echo_bytes(host, 2)
+    got = await receive(receiver, 2)
+    dut._log.info(f"rx on pin 5, tx on pin 6: echoed {got!r}")
+    assert got == b"OK", f"expected b'OK', got {got!r}"
+    assert int(dut.uio_oe.value) == 1 << 6, "only pin 6 may be driven"
+
+
+@cocotb.test()
+async def open_drain_pin(dut):
+    """I2C-style pin: value stays 0, the program only switches the direction.
+    The chip must pull pin 3 low or let it go (pull-up makes it 1), and never drive it high."""
+    host = await start(dut)
+    program = [0xC000,   # 32: SET pins, 0          the value is always 0
+               0xDD01,   # 33: SET pindirs, 1 [7]   drive: pin goes low
+               0xDD00,   # 34: SET pindirs, 0 [7]   let go: pull-up makes it high
+               0x0021]   # 35: JMP 33
+    await command(host, WRITE_PROG, 32, *words_to_bytes(program))
+    await command(host, WRITE_REG, DIV_LO, 4, DIV_HI, 0, START0, 32, BASE0, 3, OWNER, 0)
+    await command(host, WRITE_REG, CTRL, 0b01)                  # run state machine 0 only
+
+    seen, high_while_driven = set(), 0
+    for _ in range(400):
+        await FallingEdge(dut.clk)
+        seen.add(int(dut.p3.value))
+        if dut.uio_oe.value[3] == 1 and dut.uio_out.value[3] == 1:
+            high_while_driven += 1
+    dut._log.info(f"pin 3 was seen at {sorted(seen)}; clocks driven high: {high_while_driven}")
+    assert seen == {0, 1}, "pin 3 should go both low (driven) and high (released)"
+    assert high_while_driven == 0, "open drain: the chip must never drive the pin high"
+
+
+@cocotb.test(skip=GATE_LEVEL)
+async def echo_back_to_back(dut):
+    """A UART sender fires a whole sentence; the host echoes every byte. (RTL only: long.)"""
+    host = await start(dut)
+    receiver = UartSink(dut.p1, baud=115200, bits=8)
+    sender = UartSource(dut.ext0, baud=115200, bits=8)
+    await load_uart(host, divisor=54)
+    message = b"Hello, chip!"
+    cocotb.start_soon(sender.write(message))
+    await echo_bytes(host, len(message))
+    got = await receive(receiver, len(message), ms=2)
+    dut._log.info(f"sent {message!r}, got back {got!r}")
+    assert got == message, f"expected {message!r}, got {got!r}"

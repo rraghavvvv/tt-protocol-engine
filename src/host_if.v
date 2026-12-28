@@ -12,6 +12,8 @@
 // Registers: 0 = CTRL (bit 0 runs state machine 0, bit 1 runs state machine 1)
 //            1 = divisor low byte, 2 = divisor high byte
 //            3 = state machine 0 start line, 4 = state machine 1 start line
+//            5 = state machine 0 pin base, 6 = state machine 1 pin base (which real pin is its pin 0)
+//            7 = pin owner (bit i = 1: real pin i is driven by state machine 1, else by 0)
 module host_if (
     input  wire        clk,
     input  wire        rst_n,
@@ -29,6 +31,9 @@ module host_if (
     output reg  [15:0] divisor,
     output reg  [5:0]  start0,
     output reg  [5:0]  start1,
+    output reg  [2:0]  base0,
+    output reg  [2:0]  base1,
+    output reg  [7:0]  owner,
     // TX FIFO write side
     output reg         tx_write,
     output reg  [7:0]  tx_data,
@@ -107,6 +112,9 @@ module host_if (
       divisor   <= 16'd1;
       start0    <= 6'd0;
       start1    <= 6'd16;
+      base0     <= 3'd0;
+      base1     <= 3'd0;
+      owner     <= 8'd0;
       take_snapshot  <= 1'b0;
       rx_reply       <= 8'd0;
       rx_reply_valid <= 1'b0;
@@ -164,6 +172,9 @@ module host_if (
                 8'd2: divisor[15:8]  <= byte_in;
                 8'd3: start0         <= byte_in[5:0];
                 8'd4: start1         <= byte_in[5:0];
+                8'd5: base0          <= byte_in[2:0];
+                8'd6: base1          <= byte_in[2:0];
+                8'd7: owner          <= byte_in;
                 default: ;                         // unknown register: ignore
               endcase
               phase <= 2'd0;

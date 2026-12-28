@@ -4,8 +4,9 @@
 //
 //   host --SPI--> [host interface] --writes--> program memory, config registers, TX FIFO
 //                                  <--reads--- RX FIFO, status
-//   state machine 0 (runs from start0): rx pin  --PUSH--> RX FIFO
-//   state machine 1 (runs from start1): TX FIFO --PULL--> tx pin
+//   state machine 0 (runs from start0): pins --PUSH--> RX FIFO
+//   state machine 1 (runs from start1): TX FIFO --PULL--> pins
+//   pin unit: connects both machines to the 8 real pins (uio), with pin base + owner
 //
 // Nothing is baked in: the host loads the programs, sets the clock divider and starts the machines.
 module core (
@@ -16,9 +17,10 @@ module core (
     input  wire mosi,
     input  wire cs_n,
     output wire miso,
-    // protocol pins (for now: one in, one out)
-    input  wire rx,
-    output wire tx
+    // the 8 protocol pins
+    input  wire [7:0] uio_in,
+    output wire [7:0] uio_out,
+    output wire [7:0] uio_oe
 );
 
   // ---- from the host interface ----
@@ -28,6 +30,8 @@ module core (
   wire [1:0]  sm_enable;
   wire [15:0] divisor;
   wire [5:0]  start0, start1;
+  wire [2:0]  base0, base1;
+  wire [7:0]  owner;
   wire        host_tx_write;
   wire [7:0]  host_tx_data;
   wire        host_rx_read;
@@ -36,7 +40,8 @@ module core (
   wire        tick;
   wire [5:0]  pc0, pc1;
   wire [15:0] instr0, instr1;
-  wire [4:0]  pins0, pins1;
+  wire [7:0]  sm0_in, sm0_out, sm0_oe;
+  wire [7:0]  sm1_in, sm1_out, sm1_oe;
   wire        sm0_push;
   wire [7:0]  sm0_push_data;
   wire        sm1_pull;
@@ -48,6 +53,7 @@ module core (
       .sclk(sclk), .mosi(mosi), .cs_n(cs_n), .miso(miso),
       .prog_we(prog_we), .prog_addr(prog_addr), .prog_data(prog_data),
       .sm_enable(sm_enable), .divisor(divisor), .start0(start0), .start1(start1),
+      .base0(base0), .base1(base1), .owner(owner),
       .tx_write(host_tx_write), .tx_data(host_tx_data), .tx_full(tx_fifo_full),
       .rx_read(host_rx_read), .rx_data(rx_fifo_data), .rx_empty(rx_fifo_empty)
   );
@@ -68,7 +74,7 @@ module core (
   state_machine u_sm0 (
       .clk(clk), .rst_n(rst_n && sm_enable[0]), .tick(tick), .start_addr(start0),
       .pc(pc0), .instr(instr0),
-      .pin_in(rx), .pins(pins0),
+      .pins_in(sm0_in), .pins_out(sm0_out), .pins_oe(sm0_oe),
       .pull_data(8'd0), .pull_empty(1'b1), .pull(),
       .push_data(sm0_push_data), .push_full(rx_fifo_full), .push(sm0_push)
   );
@@ -90,11 +96,17 @@ module core (
   state_machine u_sm1 (
       .clk(clk), .rst_n(rst_n && sm_enable[1]), .tick(tick), .start_addr(start1),
       .pc(pc1), .instr(instr1),
-      .pin_in(1'b1), .pins(pins1),
+      .pins_in(sm1_in), .pins_out(sm1_out), .pins_oe(sm1_oe),
       .pull_data(tx_fifo_data), .pull_empty(tx_fifo_empty), .pull(sm1_pull),
       .push_data(), .push_full(1'b1), .push()
   );
 
-  assign tx = pins1[0];
+  pin_unit u_pins (
+      .clk(clk), .rst_n(rst_n),
+      .uio_in(uio_in), .base0(base0), .base1(base1), .owner(owner),
+      .sm0_in(sm0_in), .sm0_out(sm0_out), .sm0_oe(sm0_oe),
+      .sm1_in(sm1_in), .sm1_out(sm1_out), .sm1_oe(sm1_oe),
+      .uio_out(uio_out), .uio_oe(uio_oe)
+  );
 
 endmodule

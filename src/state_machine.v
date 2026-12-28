@@ -1,10 +1,15 @@
 `default_nettype none
 
 // State machine (SM): one little processor that runs one program.
-// It is everything the old core had except the clock divider and the program memory:
 //   delay counter -> program counter -> decoder -> X, OSR, ISR, pins.
-// The chip uses two of these (one receives, one sends) so it can listen and talk at once.
-// PULL takes a byte from a FIFO and PUSH puts one into a FIFO; both WAIT (stall) if they can't.
+// The chip has two of these, so it can listen and talk at the same time.
+// PULL takes a byte from a FIFO and PUSH puts one into a FIFO; both wait (stall) if they can't.
+//
+// Pins: every machine sees 8 pins, numbered 0-7 RELATIVE to its own "pin base"
+// (the pin unit turns them into real chip pins). For each pin the machine has
+//   a value     (pins_out) : what it drives when it drives
+//   a direction (pins_oe)  : 1 = drive the pin, 0 = let go (input / pulled up)
+// Open drain (I2C, 1-Wire): keep the value at 0 and change only the direction.
 module state_machine (
     input  wire        clk,
     input  wire        rst_n,
@@ -12,8 +17,9 @@ module state_machine (
     input  wire [5:0]  start_addr,   // the line this machine's program starts on
     output wire [5:0]  pc,           // which line it wants...
     input  wire [15:0] instr,        // ...and the instruction on that line
-    input  wire        pin_in,       // the input pin (read by WAIT and IN)
-    output reg  [4:0]  pins,         // the output pins (written by SET and OUT)
+    input  wire [7:0]  pins_in,      // the 8 pins as they are now (read by WAIT and IN)
+    output reg  [7:0]  pins_out,     // pin values  (written by SET pins / OUT pins)
+    output reg  [7:0]  pins_oe,      // pin directions, 1 = drive (SET pindirs / OUT pindirs)
     // PULL side: a FIFO that gives this machine bytes
     input  wire [7:0]  pull_data,    // the FIFO's front byte
     input  wire        pull_empty,   // 1 = nothing to pull: PULL must wait
@@ -31,12 +37,14 @@ module state_machine (
   localparam OP_PP   = 3'b100;     // PUSH or PULL
   localparam OP_SET  = 3'b110;
 
-  localparam DEST_PINS   = 3'b000;   // SET's target, bits [9:7]
-  localparam DEST_X      = 3'b001;
-  localparam COND_ALWAYS = 3'b000;   // JMP's condition, bits [9:7]
-  localparam COND_X_DEC  = 3'b001;
-  localparam PP_PULL     = 3'b000;   // PUSH/PULL's choice, bits [9:7]
-  localparam PP_PUSH     = 3'b001;
+  localparam DEST_PINS    = 3'b000;  // SET / OUT target, bits [9:7]
+  localparam DEST_X       = 3'b001;  // SET only
+  localparam DEST_PINDIRS = 3'b010;  // SET: pindirs.  (OUT uses 001 for pindirs, see below)
+  localparam OUT_PINDIRS  = 3'b001;
+  localparam COND_ALWAYS  = 3'b000;  // JMP's condition, bits [9:7]
+  localparam COND_X_DEC   = 3'b001;
+  localparam PP_PULL      = 3'b000;  // PUSH/PULL's choice, bits [9:7]
+  localparam PP_PUSH      = 3'b001;
 
   wire        execute;   // delay counter: first tick of this instruction -> do it
   wire        advance;   // delay counter: last tick of this instruction  -> move on
@@ -47,7 +55,8 @@ module state_machine (
   // ---- decoder: split the instruction into its fields ----
   wire [2:0] opcode    = instr[15:13];
   wire [2:0] delay     = instr[12:10];
-  wire [2:0] target    = instr[9:7];   // SET: where to write. JMP: the condition. PUSH/PULL: which.
+  wire [2:0] target    = instr[9:7];   // SET/OUT: where to write. JMP: the condition. PUSH/PULL: which.
+  wire [2:0] pin_sel   = instr[6:4];   // WAIT / IN / OUT: which pin (0-7, relative)
   wire [5:0] jmp_addr  = instr[5:0];
   wire [4:0] set_value = instr[4:0];
   wire       is_jmp    = (opcode == OP_JMP);
@@ -58,14 +67,16 @@ module state_machine (
   wire       is_push   = (opcode == OP_PP) && (target == PP_PUSH);
   wire       is_set    = (opcode == OP_SET);
 
+  wire pin_bit = pins_in[pin_sel];     // the pin that WAIT and IN look at
+
   // ---- jump decision ----
   wire jump_taken = is_jmp && ((target == COND_ALWAYS) ||
                                (target == COND_X_DEC && x != 8'd0));
 
   // ---- stall: freeze this instruction until it is allowed to happen ----
-  wire stalled = (is_wait && (pin_in != set_value[0]))   // WAIT: pin not there yet
-              || (is_pull && pull_empty)                 // PULL: nothing to take
-              || (is_push && push_full);                 // PUSH: no room
+  wire stalled = (is_wait && (pin_bit != instr[0]))     // WAIT: pin not there yet
+              || (is_pull && pull_empty)                // PULL: nothing to take
+              || (is_push && push_full);                // PUSH: no room
 
   // ---- the blocks ----
   delay_counter u_delay (
@@ -89,8 +100,8 @@ module state_machine (
 
   input_shift u_isr (
       .clk(clk), .rst_n(rst_n),
-      .shift(execute && is_in),     // IN: take one bit from the input pin
-      .in_bit(pin_in),
+      .shift(execute && is_in),     // IN: take one bit from the chosen pin
+      .in_bit(pin_bit),
       .isr(isr)
   );
 
@@ -99,14 +110,25 @@ module state_machine (
   assign push      = execute && is_push;
   assign push_data = isr;
 
-  // ---- SET and OUT drive the pins ----
+  // ---- pin values: SET pins (pins 0-4 at once) and OUT pins (one pin) ----
   always @(posedge clk) begin
     if (!rst_n)
-      pins <= 5'd0;
+      pins_out <= 8'd0;
     else if (execute && is_set && target == DEST_PINS)
-      pins <= set_value;
-    else if (execute && is_out)
-      pins[0] <= osr_bit;
+      pins_out[4:0] <= set_value;
+    else if (execute && is_out && target == DEST_PINS)
+      pins_out[pin_sel] <= osr_bit;
+  end
+
+  // ---- pin directions: SET pindirs (pins 0-4 at once) and OUT pindirs (one pin) ----
+  // After reset every pin is an input: the chip never drives a pin until a program says so.
+  always @(posedge clk) begin
+    if (!rst_n)
+      pins_oe <= 8'd0;
+    else if (execute && is_set && target == DEST_PINDIRS)
+      pins_oe[4:0] <= set_value;
+    else if (execute && is_out && target == OUT_PINDIRS)
+      pins_oe[pin_sel] <= osr_bit;
   end
 
   // ---- the X register ----
