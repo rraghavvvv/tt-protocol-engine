@@ -1,8 +1,8 @@
 `default_nettype none
 `timescale 1ns / 1ps
 
-/* This testbench just instantiates the module and makes some convenient wires
-   that can be driven / tested by the cocotb test.py.
+/* This testbench just instantiates the chip and gives its pins friendly names
+   that the cocotb test (test.py) can drive and watch.
 */
 module tb ();
 
@@ -13,18 +13,26 @@ module tb ();
     #1;
   end
 
-  // Wire up the inputs and outputs:
   reg clk;
   reg rst_n;
   reg ena;
-  reg [7:0] ui_in;
-  reg [7:0] uio_in;
+
+  // friendly names for the pins we use
+  reg  sclk, mosi, cs_n;     // host SPI, driven by the test
+  reg  rx;                   // UART into the chip, driven by the test
+  wire miso;                 // host SPI, from the chip
+  wire tx;                   // UART out of the chip
+
+  wire [7:0] ui_in  = {5'b0, cs_n, mosi, sclk};
+  wire [7:0] uio_in = {7'b0, rx};
   wire [7:0] uo_out;
   wire [7:0] uio_out;
   wire [7:0] uio_oe;
 
-  // Replace tt_um_example with your module name:
-    tt_um_rraghavvvv_protoeng user_project (
+  assign miso = uo_out[0];
+  assign tx   = uio_out[1];
+
+  tt_um_rraghavvvv_protoeng user_project (
       .ui_in  (ui_in),    // Dedicated inputs
       .uo_out (uo_out),   // Dedicated outputs
       .uio_in (uio_in),   // IOs: Input path
