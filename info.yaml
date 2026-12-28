@@ -30,6 +30,7 @@ project:
     - "output_shift.v"
     - "input_shift.v"
     - "fifo.v"
+    - "pin_unit.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
@@ -55,14 +56,14 @@ pinout:
   uo[7]: ""
 
   # Bidirectional pins
-  uio[0]: "P0 in (UART RX)"
-  uio[1]: "P1 out (UART TX)"
-  uio[2]: ""
-  uio[3]: ""
-  uio[4]: ""
-  uio[5]: ""
-  uio[6]: ""
-  uio[7]: ""
+  uio[0]: "P0 (programmable)"
+  uio[1]: "P1 (programmable)"
+  uio[2]: "P2 (programmable)"
+  uio[3]: "P3 (programmable)"
+  uio[4]: "P4 (programmable)"
+  uio[5]: "P5 (programmable)"
+  uio[6]: "P6 (programmable)"
+  uio[7]: "P7 (programmable)"
 
 # Do not change!
 yaml_version: 6
