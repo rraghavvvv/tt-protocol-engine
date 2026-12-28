@@ -24,3 +24,9 @@
 - **Real fix (planned):** separate RX/TX state machines with FIFOs, so the chip listens while it talks.
 
 - **Real fix (done):** split the core into two state machines (receive + send) with RX/TX FIFOs and blocking PULL/PUSH. The echo test now sends "Hello, chip!" back to back with no pauses and every byte comes back.
+
+## 5. Program memory test could not see a stuck write-enable (test escape)
+- **Seen:** injected bug `if (1'b1)` (write on every clock) and the tests still PASSED.
+- **Cause:** the test left waddr/wdata unchanged after each write, so the broken memory kept rewriting the same value into the same line: no visible damage.
+- **Fix:** after every write, the test puts random junk on waddr/wdata with we = 0. The injected bug now fails both tests.
+- **Lesson:** a mutation that survives means the TEST has a hole, not just the design.

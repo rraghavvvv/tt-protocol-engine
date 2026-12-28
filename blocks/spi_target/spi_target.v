@@ -16,7 +16,8 @@ module spi_target (
     output wire       miso,        // chip -> host data
     output reg  [7:0] rx_byte,     // the last byte the host sent
     output reg        rx_valid,    // 1 for one clock when a new rx_byte has arrived
-    input  wire [7:0] tx_byte      // the byte we send next (taken at the start of each byte)
+    input  wire [7:0] tx_byte,     // the byte we send next (taken at the start of each byte)
+    output wire       selected     // 1 while cs_n is low (synchronized): "a frame is going on"
 );
 
   // ---- make the outside signals safe ----
@@ -37,6 +38,7 @@ module spi_target (
   reg [7:0] shift_out;    // bits leaving on miso
 
   assign miso = shift_out[7];              // SPI sends the biggest bit first
+  assign selected = !cs_n_s;
 
   always @(posedge clk) begin
     if (!rst_n) begin
