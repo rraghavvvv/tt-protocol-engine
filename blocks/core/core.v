@@ -1,85 +1,100 @@
 `default_nettype none
 
-// The core: one clock divider, one program memory, two state machines and two FIFOs.
+// The core: a reprogrammable protocol engine.
 //
-//   host --write--> [TX FIFO] --PULL--> state machine 1 (send)    --> tx pin
-//   rx pin --> state machine 0 (receive) --PUSH--> [RX FIFO] --read--> host
+//   host --SPI--> [host interface] --writes--> program memory, config registers, TX FIFO
+//                                  <--reads--- RX FIFO, status
+//   state machine 0 (runs from start0): rx pin  --PUSH--> RX FIFO
+//   state machine 1 (runs from start1): TX FIFO --PULL--> tx pin
 //
-// Each state machine runs its own program, so the chip listens and talks at the same time.
+// Nothing is baked in: the host loads the programs, sets the clock divider and starts the machines.
 module core (
-    input  wire        clk,
-    input  wire        rst_n,
-    input  wire [15:0] divisor,        // one tick every N clocks (shared by both machines)
-    // the pins
-    input  wire        rx,             // UART receive line
-    output wire        tx,             // UART transmit line
-    // the host's side of the TX FIFO
-    input  wire        tx_write,       // 1 = add tx_write_data to the TX FIFO this clock
-    input  wire [7:0]  tx_write_data,
-    output wire        tx_full,        // 1 = TX FIFO has no room
-    // the host's side of the RX FIFO
-    input  wire        rx_read,        // 1 = remove the front byte of the RX FIFO this clock
-    output wire [7:0]  rx_read_data,   // the RX FIFO's front byte
-    output wire        rx_empty        // 1 = nothing received yet
+    input  wire clk,
+    input  wire rst_n,
+    // host SPI
+    input  wire sclk,
+    input  wire mosi,
+    input  wire cs_n,
+    output wire miso,
+    // protocol pins (for now: one in, one out)
+    input  wire rx,
+    output wire tx
 );
 
-  localparam RX_START = 6'd0;    // where each program begins in the memory
-  localparam TX_START = 6'd16;
+  // ---- from the host interface ----
+  wire        prog_we;
+  wire [5:0]  prog_addr;
+  wire [15:0] prog_data;
+  wire [1:0]  sm_enable;
+  wire [15:0] divisor;
+  wire [5:0]  start0, start1;
+  wire        host_tx_write;
+  wire [7:0]  host_tx_data;
+  wire        host_rx_read;
 
+  // ---- between the blocks ----
   wire        tick;
+  wire [5:0]  pc0, pc1;
+  wire [15:0] instr0, instr1;
+  wire [4:0]  pins0, pins1;
+  wire        sm0_push;
+  wire [7:0]  sm0_push_data;
+  wire        sm1_pull;
+  wire [7:0]  tx_fifo_data, rx_fifo_data;
+  wire        tx_fifo_empty, tx_fifo_full, rx_fifo_empty, rx_fifo_full;
 
-  wire [5:0]  rx_pc,    tx_pc;       // each machine's current line
-  wire [15:0] rx_instr, tx_instr;    // ...and the instruction on it
-  wire [4:0]  rx_pins,  tx_pins;     // each machine's output pins
+  host_if u_host (
+      .clk(clk), .rst_n(rst_n),
+      .sclk(sclk), .mosi(mosi), .cs_n(cs_n), .miso(miso),
+      .prog_we(prog_we), .prog_addr(prog_addr), .prog_data(prog_data),
+      .sm_enable(sm_enable), .divisor(divisor), .start0(start0), .start1(start1),
+      .tx_write(host_tx_write), .tx_data(host_tx_data), .tx_full(tx_fifo_full),
+      .rx_read(host_rx_read), .rx_data(rx_fifo_data), .rx_empty(rx_fifo_empty)
+  );
 
-  wire        rx_push;               // receive machine -> RX FIFO
-  wire [7:0]  rx_push_data;
-  wire        rx_fifo_full;
-
-  wire        tx_pull;               // TX FIFO -> send machine
-  wire [7:0]  tx_pull_data;
-  wire        tx_fifo_empty;
+  prog_mem u_mem (
+      .clk(clk),
+      .we(prog_we), .waddr(prog_addr), .wdata(prog_data),
+      .raddr_a(pc0), .rdata_a(instr0),
+      .raddr_b(pc1), .rdata_b(instr1)
+  );
 
   clk_div u_div (
       .clk(clk), .rst_n(rst_n), .divisor(divisor), .tick(tick)
   );
 
-  // One memory, read in two places at once: a copy of the ROM per machine.
-  program_rom u_rom_rx (.addr(rx_pc), .instr(rx_instr));
-  program_rom u_rom_tx (.addr(tx_pc), .instr(tx_instr));
-
-  // ---- state machine 0: receive ----
-  state_machine u_sm_rx (
-      .clk(clk), .rst_n(rst_n), .tick(tick), .start_addr(RX_START),
-      .pc(rx_pc), .instr(rx_instr),
-      .pin_in(rx), .pins(rx_pins),
-      .pull_data(8'd0), .pull_empty(1'b1), .pull(),               // never PULLs
-      .push_data(rx_push_data), .push_full(rx_fifo_full), .push(rx_push)
+  // A state machine is held in reset until the host sets its enable bit,
+  // so it always starts cleanly from its start line.
+  state_machine u_sm0 (
+      .clk(clk), .rst_n(rst_n && sm_enable[0]), .tick(tick), .start_addr(start0),
+      .pc(pc0), .instr(instr0),
+      .pin_in(rx), .pins(pins0),
+      .pull_data(8'd0), .pull_empty(1'b1), .pull(),
+      .push_data(sm0_push_data), .push_full(rx_fifo_full), .push(sm0_push)
   );
 
   fifo u_rx_fifo (
       .clk(clk), .rst_n(rst_n),
-      .write(rx_push), .write_data(rx_push_data),
-      .read(rx_read), .read_data(rx_read_data),
-      .empty(rx_empty), .full(rx_fifo_full)
+      .write(sm0_push), .write_data(sm0_push_data),
+      .read(host_rx_read), .read_data(rx_fifo_data),
+      .empty(rx_fifo_empty), .full(rx_fifo_full)
   );
 
-  // ---- state machine 1: send ----
   fifo u_tx_fifo (
       .clk(clk), .rst_n(rst_n),
-      .write(tx_write), .write_data(tx_write_data),
-      .read(tx_pull), .read_data(tx_pull_data),
-      .empty(tx_fifo_empty), .full(tx_full)
+      .write(host_tx_write), .write_data(host_tx_data),
+      .read(sm1_pull), .read_data(tx_fifo_data),
+      .empty(tx_fifo_empty), .full(tx_fifo_full)
   );
 
-  state_machine u_sm_tx (
-      .clk(clk), .rst_n(rst_n), .tick(tick), .start_addr(TX_START),
-      .pc(tx_pc), .instr(tx_instr),
-      .pin_in(1'b1), .pins(tx_pins),                              // never reads a pin
-      .pull_data(tx_pull_data), .pull_empty(tx_fifo_empty), .pull(tx_pull),
-      .push_data(), .push_full(1'b1), .push()                     // never PUSHes
+  state_machine u_sm1 (
+      .clk(clk), .rst_n(rst_n && sm_enable[1]), .tick(tick), .start_addr(start1),
+      .pc(pc1), .instr(instr1),
+      .pin_in(1'b1), .pins(pins1),
+      .pull_data(tx_fifo_data), .pull_empty(tx_fifo_empty), .pull(sm1_pull),
+      .push_data(), .push_full(1'b1), .push()
   );
 
-  assign tx = tx_pins[0];
+  assign tx = pins1[0];
 
 endmodule
