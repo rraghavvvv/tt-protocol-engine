@@ -15,6 +15,7 @@ module state_machine (
     input  wire        rst_n,
     input  wire        tick,         // from the shared clock divider
     input  wire [5:0]  start_addr,   // the line this machine's program starts on
+    input  wire        msb_first,    // shift order for OUT and IN: 0 = bit 0 first (UART), 1 = bit 7 first (SPI, I2C)
     output wire [5:0]  pc,           // which line it wants...
     input  wire [15:0] instr,        // ...and the instruction on that line
     input  wire [7:0]  pins_in,      // the 8 pins as they are now (read by WAIT and IN)
@@ -40,6 +41,8 @@ module state_machine (
   localparam DEST_PINS    = 3'b000;  // SET / OUT target, bits [9:7]
   localparam DEST_X       = 3'b001;  // SET only
   localparam DEST_PINDIRS = 3'b010;  // SET: pindirs.  (OUT uses 001 for pindirs, see below)
+  localparam DEST_PIN     = 3'b011;  // SET: ONE pin's value     (pin in [6:4], value in bit 0)
+  localparam DEST_PINDIR  = 3'b100;  // SET: ONE pin's direction (pin in [6:4], value in bit 0)
   localparam OUT_PINDIRS  = 3'b001;
   localparam COND_ALWAYS  = 3'b000;  // JMP's condition, bits [9:7]
   localparam COND_X_DEC   = 3'b001;
@@ -91,7 +94,7 @@ module state_machine (
   );
 
   output_shift u_osr (
-      .clk(clk), .rst_n(rst_n),
+      .clk(clk), .rst_n(rst_n), .msb_first(msb_first),
       .load(pull),                  // PULL: take in the FIFO's front byte
       .load_data(pull_data),
       .shift(execute && is_out),    // OUT: step everyone right
@@ -99,7 +102,7 @@ module state_machine (
   );
 
   input_shift u_isr (
-      .clk(clk), .rst_n(rst_n),
+      .clk(clk), .rst_n(rst_n), .msb_first(msb_first),
       .shift(execute && is_in),     // IN: take one bit from the chosen pin
       .in_bit(pin_bit),
       .isr(isr)
@@ -110,23 +113,27 @@ module state_machine (
   assign push      = execute && is_push;
   assign push_data = isr;
 
-  // ---- pin values: SET pins (pins 0-4 at once) and OUT pins (one pin) ----
+  // ---- pin values: SET pins (pins 0-4 at once), SET pin (one pin), OUT pins (one pin) ----
   always @(posedge clk) begin
     if (!rst_n)
       pins_out <= 8'd0;
     else if (execute && is_set && target == DEST_PINS)
       pins_out[4:0] <= set_value;
+    else if (execute && is_set && target == DEST_PIN)
+      pins_out[pin_sel] <= instr[0];     // only this pin changes: a clock can toggle under data
     else if (execute && is_out && target == DEST_PINS)
       pins_out[pin_sel] <= osr_bit;
   end
 
-  // ---- pin directions: SET pindirs (pins 0-4 at once) and OUT pindirs (one pin) ----
+  // ---- pin directions: SET pindirs (pins 0-4), SET pindir (one pin), OUT pindirs (one pin) ----
   // After reset every pin is an input: the chip never drives a pin until a program says so.
   always @(posedge clk) begin
     if (!rst_n)
       pins_oe <= 8'd0;
     else if (execute && is_set && target == DEST_PINDIRS)
       pins_oe[4:0] <= set_value;
+    else if (execute && is_set && target == DEST_PINDIR)
+      pins_oe[pin_sel] <= instr[0];
     else if (execute && is_out && target == OUT_PINDIRS)
       pins_oe[pin_sel] <= osr_bit;
   end

@@ -71,15 +71,17 @@ async def loads_a_program(dut):
 
 @cocotb.test()
 async def sets_registers(dut):
-    """WRITE_REG: divisor = 54 (two bytes), start lines, pin bases, pin owner, then turn both machines on."""
+    """WRITE_REG: divisor, start lines, pin bases, pin owner, machine setup, then turn both machines on."""
     host, chip = await start(dut)
-    await command(host, WRITE_REG, 1, 54, 2, 0, 3, 0, 4, 16, 5, 5, 6, 6, 7, 0b0100_0000, 0, 0b11)
+    assert int(dut.smcfg.value) == 0b0001, "after reset: machine 1 sends, machine 0 receives, LSB first"
+    await command(host, WRITE_REG, 1, 54, 2, 0, 3, 0, 4, 16, 5, 5, 6, 6, 7, 0b0100_0000, 8, 0b1011, 0, 0b11)
     await ClockCycles(dut.clk, 5)
     got = (int(dut.divisor.value), int(dut.start0.value), int(dut.start1.value),
-           int(dut.base0.value), int(dut.base1.value), int(dut.owner.value), int(dut.sm_enable.value))
+           int(dut.base0.value), int(dut.base1.value), int(dut.owner.value),
+           int(dut.smcfg.value), int(dut.sm_enable.value))
     dut._log.info(f"divisor={got[0]} start0={got[1]} start1={got[2]} base0={got[3]} base1={got[4]} "
-                  f"owner={got[5]:08b} enable={got[6]:02b}")
-    assert got == (54, 0, 16, 5, 6, 0b0100_0000, 0b11), f"registers wrong: {got}"
+                  f"owner={got[5]:08b} smcfg={got[6]:04b} enable={got[7]:02b}")
+    assert got == (54, 0, 16, 5, 6, 0b0100_0000, 0b1011, 0b11), f"registers wrong: {got}"
     dut._log.info("registers set correctly")
 
 

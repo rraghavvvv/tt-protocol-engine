@@ -5,8 +5,9 @@ from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge
 
 
-async def start(dut):
+async def start(dut, msb_first=0):
     cocotb.start_soon(Clock(dut.clk, 20, unit="ns").start())  # 50 MHz
+    dut.msb_first.value = msb_first
     dut.load.value = 0
     dut.shift.value = 0
     dut.load_data.value = 0
@@ -43,8 +44,20 @@ async def send_letter_A(dut):
 
 
 @cocotb.test()
+async def send_letter_A_msb_first(dut):
+    """Same 'A', but biggest bit first (SPI / I2C order): 0100 0001 read from the left."""
+    await start(dut, msb_first=1)
+    first = await one_clock(dut, load=1, data=ord("A"))
+    bits = [first]
+    for _ in range(7):
+        bits.append(await one_clock(dut, shift=1))
+    dut._log.info(f"'A' biggest bit first: {bits}")
+    assert bits == [0, 1, 0, 0, 0, 0, 0, 1], f"wrong bit order: {bits}"
+
+
+@cocotb.test()
 async def random_against_model(dut):
-    """Random loads and shifts; a Python model tracks the register."""
+    """Random loads, shifts and directions; a Python model tracks the register."""
     await start(dut)
     random.seed(3)
     model = 0                                   # the model's copy of the 8 bits
@@ -52,13 +65,16 @@ async def random_against_model(dut):
         load = random.random() < 0.15           # sometimes load a new byte
         shift = random.randint(0, 1)
         data = random.randint(0, 255)
+        msb = random.randint(0, 1)              # the order setting can change at any time
+        dut.msb_first.value = msb
 
         if load:                                # what the register SHOULD do
             model = data
         elif shift:
-            model = model >> 1                  # step right; a 0 enters at the top
+            model = (model << 1) & 0xFF if msb else model >> 1
 
         got = await one_clock(dut, int(load), data, shift)
-        assert got == model & 1, (f"clock {clock_number}: load={int(load)} shift={shift} "
-                                  f"-> expected out_bit {model & 1}, got {got}")
+        expected = (model >> 7) & 1 if msb else model & 1
+        assert got == expected, (f"clock {clock_number}: load={int(load)} shift={shift} msb_first={msb} "
+                                 f"-> expected out_bit {expected}, got {got}")
     dut._log.info("2000 random clocks: hardware matched the model every time")

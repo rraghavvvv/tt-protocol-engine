@@ -14,6 +14,9 @@
 //            3 = state machine 0 start line, 4 = state machine 1 start line
 //            5 = state machine 0 pin base, 6 = state machine 1 pin base (which real pin is its pin 0)
 //            7 = pin owner (bit i = 1: real pin i is driven by state machine 1, else by 0)
+//            8 = machine setup: bit 0 = which machine PULLs from the TX FIFO (0 or 1)
+//                               bit 1 = which machine PUSHes into the RX FIFO (0 or 1)
+//                               bit 2 = machine 0 shifts biggest bit first, bit 3 = machine 1 does
 module host_if (
     input  wire        clk,
     input  wire        rst_n,
@@ -34,6 +37,7 @@ module host_if (
     output reg  [2:0]  base0,
     output reg  [2:0]  base1,
     output reg  [7:0]  owner,
+    output reg  [3:0]  smcfg,
     // TX FIFO write side
     output reg         tx_write,
     output reg  [7:0]  tx_data,
@@ -115,6 +119,7 @@ module host_if (
       base0     <= 3'd0;
       base1     <= 3'd0;
       owner     <= 8'd0;
+      smcfg     <= 4'b0001;               // UART default: machine 1 sends, machine 0 receives
       take_snapshot  <= 1'b0;
       rx_reply       <= 8'd0;
       rx_reply_valid <= 1'b0;
@@ -175,6 +180,7 @@ module host_if (
                 8'd5: base0          <= byte_in[2:0];
                 8'd6: base1          <= byte_in[2:0];
                 8'd7: owner          <= byte_in;
+                8'd8: smcfg          <= byte_in[3:0];
                 default: ;                         // unknown register: ignore
               endcase
               phase <= 2'd0;

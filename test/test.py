@@ -11,12 +11,13 @@ import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, with_timeout
 from cocotbext.spi import SpiBus, SpiConfig, SpiMaster
+from cocotbext.spi.devices.generic import SpiSlaveLoopback
 from cocotbext.uart import UartSink, UartSource
 
 GATE_LEVEL = os.environ.get("GATES") == "yes"     # long tests are skipped on the (slow) gate-level run
 
 WRITE_PROG, WRITE_REG, WRITE_TX, READ_RX, STATUS = 0x01, 0x02, 0x03, 0x04, 0x05
-CTRL, DIV_LO, DIV_HI, START0, START1, BASE0, BASE1, OWNER = range(8)   # register numbers
+CTRL, DIV_LO, DIV_HI, START0, START1, BASE0, BASE1, OWNER, SMCFG = range(9)   # register numbers
 
 # The UART programs, as machine code. The chip starts empty; the host loads these.
 RECEIVE = [0x2000, 0xDC87, 0x0803, 0x4001, 0x1883, 0x8080, 0x0000]           # lines 0-6, pin 0 = rx
@@ -81,6 +82,20 @@ async def echo_bytes(host, how_many):
         if moved == how_many:
             return
     assert False, f"host only received {moved} of {how_many} bytes"
+
+
+async def read_rx(host, how_many):
+    """Read exactly how_many bytes from the RX FIFO, using STATUS to know when one is there
+    (so a received 0x00 is not mistaken for 'empty')."""
+    got = []
+    for _ in range(2000):
+        status = await command(host, STATUS, 0)
+        if status[1] & 1 == 0:                                  # bit 0 = rx_empty
+            reply = await command(host, READ_RX, 0)
+            got.append(reply[1])
+            if len(got) == how_many:
+                return got
+    assert False, f"only {len(got)} of {how_many} bytes arrived: {got}"
 
 
 async def receive(receiver, how_many, ms=1):
@@ -151,6 +166,46 @@ async def open_drain_pin(dut):
     dut._log.info(f"pin 3 was seen at {sorted(seen)}; clocks driven high: {high_while_driven}")
     assert seen == {0, 1}, "pin 3 should go both low (driven) and high (released)"
     assert high_while_driven == 0, "open drain: the chip must never drive the pin high"
+
+
+# SPI controller, mode 0, biggest bit first. One machine does everything.
+# Its pins: 0 = SCK, 1 = MOSI, 2 = MISO (input), 3 = CS.
+SPI_MODE0 = [0xC008,   # 16: SET pins, 0b01000      CS high, SCK low, MOSI low
+             0xC10B,   # 17: SET pindirs, 0b01011   SCK, MOSI, CS are outputs; MISO is an input
+             0x8000,   # 18: PULL                   wait for a byte from the host
+             0xC1B0,   # 19: SET pin 3, 0           CS low: start talking
+             0xC087,   # 20: SET X, 7               8 bits
+             0x6411,   # 21: OUT pins, pin 1 [1]    MOSI = next bit (biggest first)
+             0xC181,   # 22: SET pin 0, 1           SCK rises: the device reads MOSI...
+             0x4021,   # 23: IN pin 2               ...and we read MISO
+             0xC180,   # 24: SET pin 0, 0           SCK falls: the device puts out its next bit
+             0x0095,   # 25: JMP X--, 21
+             0xC1B1,   # 26: SET pin 3, 1           CS high: done
+             0x8080,   # 27: PUSH                   the byte we received -> host
+             0x0012]   # 28: JMP 18
+
+
+@cocotb.test()
+async def spi_controller_mode0(dut):
+    """The chip becomes an SPI controller on pins 4-7 and talks to an SPI device model.
+    The device (a 'loopback') answers each byte with the byte it received the time before."""
+    host = await start(dut)
+    device = SpiSlaveLoopback(SpiBus(dut, sclk_name="p4", mosi_name="p5", miso_name="ext6", cs_name="p7"),
+                              SpiConfig(cpol=False, cpha=False, msb_first=True))
+    await command(host, WRITE_PROG, 16, *words_to_bytes(SPI_MODE0))
+    await command(host, WRITE_REG, DIV_LO, 4, DIV_HI, 0, START1, 16, BASE1, 4,
+                  OWNER, 0b1011_0000,               # machine 1 drives pins 4 (SCK), 5 (MOSI), 7 (CS)
+                  SMCFG, 0b1011)                    # machine 1: TX FIFO + RX FIFO, biggest bit first
+    await command(host, WRITE_REG, CTRL, 0b10)      # run machine 1 only
+    sent = [0xA5, 0x3C, 0x81]
+    await command(host, WRITE_TX, *sent)
+
+    replies = await read_rx(host, 3)                # the bytes the chip read on MISO
+    last = await with_timeout(device.get_contents(), 1, "ms")
+    dut._log.info(f"chip sent {[hex(b) for b in sent]}; device answered {[hex(b) for b in replies]}; "
+                  f"device holds {last:#04x}")
+    assert replies == [0x00] + sent[:2], f"device answers 0 first, then each byte one frame later: {replies}"
+    assert last == sent[2], "the device should have received the last byte too"
 
 
 @cocotb.test(skip=GATE_LEVEL)
