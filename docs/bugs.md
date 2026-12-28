@@ -41,16 +41,6 @@
 - **Cause:** the reply was chosen when the previous byte ended (FIFO empty → 0), but the pop decision looked at the FIFO again at the end of the dummy byte (now not empty) and removed the new byte, which had never been sent.
 - **Fix:** snapshot the front byte and a "valid" flag one clock after each byte; send the snapshot; pop only if the snapshot was valid. What is removed now always matches what was sent.
 
-## 6. Back-to-back SPI frames merged into one (host timing requirement)
-- **Seen:** a STATUS frame followed straight away by READ_RX returned garbage; the second command byte was treated as data.
-- **Cause:** the test's SPI controller kept cs_n high for only 1 ns between frames. The chip samples cs_n through a 2-flip-flop synchronizer at 20 ns per clock, so the gap was invisible and the two frames looked like one.
-- **Fix:** cs_n must stay high for at least ~3 clocks (60 ns at 50 MHz) between frames. The tests use 500 ns, and this goes in the datasheet as a host timing requirement.
-
-## 7. READ_RX could lose a byte that arrived mid-transfer (race condition)
-- **Seen:** directed test: a byte pushed into the RX FIFO during a READ_RX dummy byte disappeared. The host got 0x00 and the FIFO was empty afterwards.
-- **Cause:** the reply was chosen when the previous byte ended (FIFO empty → 0), but the pop decision looked at the FIFO again at the end of the dummy byte (now not empty) and removed the new byte, which had never been sent.
-- **Fix:** snapshot the front byte and a "valid" flag one clock after each byte; send the snapshot; pop only if the snapshot was valid. What is removed now always matches what was sent.
-
 ## 8. The rx pin entered the chip without a synchronizer (found in design review)
 - **Seen:** no test failure: simulation cannot show metastability. Found by reviewing every input path while adding the pin unit.
 - **Cause:** the UART rx pin went straight into the state machine's WAIT/IN logic. On silicon, an rx edge landing on a clock edge could make WAIT and IN see different values.
