@@ -45,3 +45,9 @@
 - **Seen:** no test failure: simulation cannot show metastability. Found by reviewing every input path while adding the pin unit.
 - **Cause:** the UART rx pin went straight into the state machine's WAIT/IN logic. On silicon, an rx edge landing on a clock edge could make WAIT and IN see different values.
 - **Fix:** the pin unit puts a 2-flip-flop synchronizer on all 8 protocol pins. Lesson: some bugs are found by review, not by tests.
+
+## 9. A switched-off state machine still ran its first instruction (found by the gate-level test)
+- **Seen:** GitHub gl_test (run #26): `chip_loads_uart_and_sends` timed out, but only when it ran FIRST. All RTL tests passed, and the same UART code passed in the next gate-level test.
+- **Cause:** a machine whose CTRL bit is 0 is held in reset, but its delay counter still produced `execute` on every tick, so the instruction at its start line kept running. At power-up that line is unwritten: in RTL the instruction is X and Icarus treats `if (X)` as false, so ~3,500 X PUSH/PULL pulses were silently ignored. Real gates store the X in the FIFO's flip-flops, which breaks the FIFO. On silicon, memory powers up random, so a switched-off machine sitting on a PULL would eat the host's TX bytes.
+- **Fix:** the delay counter only gets ticks while the machine runs: `.tick(tick && rst_n && !stalled)`. New test `switched_off_machine_takes_nothing`: PULL at the start line, machine off, 4 bytes written → the TX FIFO must still be full (it was empty before the fix). Reproduced locally with IHP's cell models: before the fix the test failed at the same time as on GitHub (1174280 ns); after it, all gate-level tests pass.
+- **Lesson:** RTL simulation can hide X problems. Gate-level simulation is not a formality.

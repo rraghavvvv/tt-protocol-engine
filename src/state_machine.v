@@ -91,8 +91,10 @@ module state_machine (
               || (is_meas && (pin_bit == instr[0]));    // MEASURE: pin still at v, keep counting
 
   // ---- the blocks ----
+  // tick only while running: a switched-off machine (rst_n = 0) must not execute anything,
+  // or its PUSH/PULL would still pulse and change the FIFOs (bug #9, found by the gate-level test)
   delay_counter u_delay (
-      .clk(clk), .rst_n(rst_n), .tick(tick && !stalled), .delay(delay),
+      .clk(clk), .rst_n(rst_n), .tick(tick && rst_n && !stalled), .delay(delay),
       .execute(execute), .advance(advance)
   );
 

@@ -107,6 +107,18 @@ async def receive(receiver, how_many, ms=1):
 
 
 @cocotb.test()
+async def switched_off_machine_takes_nothing(dut):
+    """A machine that is switched off (CTRL bit = 0) must not run ANY instruction, not even
+    the one at its start line. Here that line is PULL: if it ran, the TX FIFO would be drained."""
+    host = await start(dut)
+    await command(host, WRITE_PROG, 16, *words_to_bytes([0x8000, 0x0010]))   # 16: PULL   17: JMP 16
+    await command(host, WRITE_TX, 1, 2, 3, 4)                                # machine 1 is still OFF
+    status = (await command(host, STATUS, 0))[1]
+    dut._log.info(f"machine 1 off, 4 bytes written: STATUS = {status:03b} (bit 1 = TX FIFO full)")
+    assert status & 0b010, "a switched-off machine must not take bytes from the TX FIFO"
+
+
+@cocotb.test()
 async def chip_loads_uart_and_sends(dut):
     """The host loads the UART programs over SPI; the chip then sends 'Hi!' on pin 1."""
     host = await start(dut)
