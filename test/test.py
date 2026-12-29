@@ -19,6 +19,7 @@ GATE_LEVEL = os.environ.get("GATES") == "yes"     # long tests are skipped on th
 
 WRITE_PROG, WRITE_REG, WRITE_TX, READ_RX, STATUS = 0x01, 0x02, 0x03, 0x04, 0x05
 CTRL, DIV_LO, DIV_HI, START0, START1, BASE0, BASE1, OWNER, SMCFG = range(9)   # register numbers
+CRC_POLY_LO, CRC_POLY_HI, CRC_INIT_LO, CRC_INIT_HI = range(9, 13)
 
 # The UART programs, as machine code. The chip starts empty; the host loads these.
 RECEIVE = [0x2000, 0xDC87, 0x0803, 0x4001, 0x1883, 0x8080, 0x0000]           # lines 0-6, pin 0 = rx
@@ -328,6 +329,98 @@ async def auto_baud(dut):
         await echo_bytes(host, 2)
         got = await receive(receiver, 2, ms=3)
         assert got == b"ok", f"{baud} baud: expected b'ok', got {got!r}"
+
+
+async def write_tx_all(host, data):
+    """Put bytes into the TX FIFO one at a time, waiting whenever it is full (it holds only 4)."""
+    for byte in data:
+        while (await command(host, STATUS, 0))[1] & 0b010:      # bit 1 = TX FIFO full
+            pass
+        await command(host, WRITE_TX, byte)
+
+
+# Modbus RTU: UART bytes, then a CRC-16 that the CHIP computes and appends (low byte first).
+# Machine 1, tx on pin 1, 115200 baud. Same byte-sending code as SEND, three times:
+# for the data bytes, for the CRC's low byte, and for its high byte.
+MODBUS_SEND = [0xC001,   # 16: SET pins, 1           idle high...
+               0xC101,   # 17: SET pindirs, 1        ...then drive pin 0
+               0xC280,   # 18: SET CRC               new frame: CRC starts again
+               0x8000,   # 19: PULL                  next data byte
+               0xC087,   # 20: SET X, 7
+               0xDC00,   # 21: SET pins, 0 [7]       start bit
+               0x7801,   # 22: OUT pins, 1 [6]       data bit (the CRC unit sees it too)
+               0x0096,   # 23: JMP X--, 22
+               0xDC01,   # 24: SET pins, 1 [7]       stop bit
+               0x01D3,   # 25: JMP TXDATA, 19        more data waiting? send it
+               0x8300,   # 26: PULL CRCLO            no: load the CRC's low byte...
+               0xC087,   # 27: SET X, 7
+               0xDC00,   # 28: SET pins, 0 [7]
+               0x7801,   # 29: OUT pins, 1 [6]       (CRC bits do not change the CRC)
+               0x009D,   # 30: JMP X--, 29
+               0xDC01,   # 31: SET pins, 1 [7]
+               0x8380,   # 32: PULL CRCHI            ...then its high byte
+               0xC087,   # 33: SET X, 7
+               0xDC00,   # 34: SET pins, 0 [7]
+               0x7801,   # 35: OUT pins, 1 [6]
+               0x00A3,   # 36: JMP X--, 35
+               0xDC01,   # 37: SET pins, 1 [7]
+               0x0012]   # 38: JMP 18                next frame
+
+
+@cocotb.test()
+async def modbus_frame_gets_crc(dut):
+    """The chip sends a Modbus request and appends the CRC-16 itself. The receiver must see the
+    published example frame 01 03 00 00 00 0A C5 CD ("read 10 registers from device 1")."""
+    host = await start(dut)
+    receiver = UartSink(dut.p1, baud=115200, bits=8)
+    await command(host, WRITE_PROG, 16, *words_to_bytes(MODBUS_SEND))
+    await command(host, WRITE_REG, DIV_LO, 54, DIV_HI, 0, START1, 16, BASE1, 1, OWNER, 0b10,
+                  CRC_POLY_LO, 0x01, CRC_POLY_HI, 0xA0,          # CRC-16/MODBUS: 0xA001, smallest bit first
+                  CRC_INIT_LO, 0xFF, CRC_INIT_HI, 0xFF,          # start value 0xFFFF
+                  SMCFG, 0b01_0001)                              # machine 1: TX FIFO, feeds the CRC (OUT bits)
+    await command(host, WRITE_REG, CTRL, 0b10)
+    request = [0x01, 0x03, 0x00, 0x00, 0x00, 0x0A]
+    await write_tx_all(host, request)
+    got = await receive(receiver, 8)
+    dut._log.info(f"Modbus frame on the wire: {got.hex(' ')}")
+    assert got == bytes(request + [0xC5, 0xCD]), f"expected 01 03 00 00 00 0a c5 cd, got {got.hex(' ')}"
+
+
+# SPI with a CRC: the chip keeps CS low for the whole message, then reports the CRC-16/XMODEM
+# of everything it sent (biggest bit first) to the host. Pins: 0 = SCK, 1 = MOSI, 3 = CS.
+SPI_CRC = [0xC008,   # 16: SET pins, 0b01000       CS high, SCK low
+           0xC10B,   # 17: SET pindirs, 0b01011
+           0xC280,   # 18: SET CRC                 new message
+           0x8000,   # 19: PULL
+           0xC1B0,   # 20: SET pin 3, 0            CS low
+           0xC087,   # 21: SET X, 7
+           0x6411,   # 22: OUT pins, pin 1 [1]     MOSI (the CRC unit sees it too)
+           0xC181,   # 23: SET pin 0, 1            SCK high
+           0xC180,   # 24: SET pin 0, 0            SCK low
+           0x0096,   # 25: JMP X--, 22
+           0x01DF,   # 26: JMP TXDATA, 31          more bytes? keep CS low and go on
+           0xC1B1,   # 27: SET pin 3, 1            CS high: message over
+           0x8280,   # 28: PUSH CRCHI              CRC -> host
+           0x8200,   # 29: PUSH CRCLO
+           0x0012,   # 30: JMP 18
+           0x8000,   # 31: PULL
+           0x0015]   # 32: JMP 21
+
+
+@cocotb.test()
+async def spi_message_crc(dut):
+    """Same CRC unit, different CRC: XMODEM (0x1021, start 0, biggest bit first) over an SPI message.
+    "123456789" must give the published check value 0x31C3."""
+    host = await start(dut)
+    await command(host, WRITE_PROG, 16, *words_to_bytes(SPI_CRC))
+    await command(host, WRITE_REG, DIV_LO, 50, DIV_HI, 0, START1, 16, BASE1, 4, OWNER, 0b1011_0000,
+                  CRC_POLY_LO, 0x21, CRC_POLY_HI, 0x10, CRC_INIT_LO, 0, CRC_INIT_HI, 0,
+                  SMCFG, 0b01_1011)                              # machine 1: both FIFOs, biggest bit first, feeds the CRC
+    await command(host, WRITE_REG, CTRL, 0b10)
+    await write_tx_all(host, b"123456789")
+    hi, lo = await read_rx(host, 2)
+    dut._log.info(f"SPI message '123456789': chip's CRC-16/XMODEM = {hi << 8 | lo:#06x} (published 0x31c3)")
+    assert hi << 8 | lo == 0x31C3
 
 
 @cocotb.test(skip=GATE_LEVEL)

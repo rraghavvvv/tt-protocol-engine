@@ -125,3 +125,28 @@ async def byte_arriving_mid_read_is_not_lost(dut):
     reply = await command(host, READ_RX, 0)
     assert reply[1] == 0x42, f"the next READ_RX should return the late byte, got {reply[1]:#04x}"
     dut._log.info("the late byte waited in the FIFO and came out on the next read")
+
+
+@cocotb.test()
+async def crc_registers(dut):
+    """Registers 9-12 set the CRC's formula and start value. Writing the start value (11, 12)
+    must also restart the CRC: one crc_load pulse per write. Writing the formula (9, 10) must not."""
+    host, chip = await start(dut)
+    loads = 0
+
+    async def count_loads():
+        nonlocal loads
+        while True:
+            await RisingEdge(dut.clk)
+            loads += int(dut.crc_load.value)
+
+    cocotb.start_soon(count_loads())
+    await command(host, WRITE_REG, 9, 0x01, 10, 0xA0)                  # formula 0xA001
+    await ClockCycles(dut.clk, 5)
+    assert loads == 0, "writing the formula must not restart the CRC"
+    await command(host, WRITE_REG, 11, 0xFF, 12, 0xEE, 8, 0b11_0001)   # start value 0xEEFF, CRC setup bits
+    await ClockCycles(dut.clk, 5)
+    poly, init, smcfg = int(dut.crc_poly.value), int(dut.crc_init.value), int(dut.smcfg.value)
+    dut._log.info(f"crc_poly={poly:#06x} crc_init={init:#06x} smcfg={smcfg:06b} restarts={loads}")
+    assert (poly, init, smcfg) == (0xA001, 0xEEFF, 0b11_0001)
+    assert loads == 2, f"each start-value write should restart the CRC once, saw {loads}"

@@ -28,7 +28,13 @@ module state_machine (
     // PUSH side: a FIFO that takes bytes from this machine
     output wire [7:0]  push_data,    // the byte to push (the ISR)
     input  wire        push_full,    // 1 = no room: PUSH must wait
-    output wire        push          // 1 for one clock: "store push_data"
+    output wire        push,         // 1 for one clock: "store push_data"
+    // CRC unit
+    input  wire [15:0] crc_value,    // the checksum so far (for PUSH CRC / PULL CRC)
+    input  wire        crc_from_in,  // 1 = feed the CRC with the bits IN reads, 0 = with the bits OUT sends
+    output wire        crc_feed,     // 1 for one clock: "take crc_bit"
+    output wire        crc_bit,
+    output wire        crc_restart   // 1 for one clock: SET CRC (start again from the start value)
 );
 
   localparam OP_JMP  = 3'b000;
@@ -44,6 +50,7 @@ module state_machine (
   localparam DEST_PINDIRS = 3'b010;  // SET: pindirs.  (OUT uses 001 for pindirs, see below)
   localparam DEST_PIN     = 3'b011;  // SET: ONE pin's value     (pin in [6:4], value in bit 0)
   localparam DEST_PINDIR  = 3'b100;  // SET: ONE pin's direction (pin in [6:4], value in bit 0)
+  localparam DEST_CRC     = 3'b101;  // SET CRC: restart the CRC from its start value
   localparam OUT_PINDIRS  = 3'b001;
   localparam COND_ALWAYS  = 3'b000;  // JMP's condition, bits [9:7]
   localparam COND_X_DEC   = 3'b001;  //   X != 0 (then X = X - 1)
@@ -52,6 +59,10 @@ module state_machine (
   localparam PP_PUSH      = 3'b001;  //   push the ISR
   localparam PP_PUSH_MLO  = 3'b010;  //   push the last MEASURE result, low byte
   localparam PP_PUSH_MHI  = 3'b011;  //   push the last MEASURE result, high byte
+  localparam PP_PUSH_CLO  = 3'b100;  //   push the CRC, low byte
+  localparam PP_PUSH_CHI  = 3'b101;  //   push the CRC, high byte
+  localparam PP_PULL_CLO  = 3'b110;  //   load the OSR with the CRC's low byte  (so OUT can send it)
+  localparam PP_PULL_CHI  = 3'b111;  //   load the OSR with the CRC's high byte
 
   wire        execute;   // delay counter: first tick of this instruction -> do it
   wire        advance;   // delay counter: last tick of this instruction  -> move on
@@ -60,6 +71,7 @@ module state_machine (
   reg  [7:0]  x;         // the X register: a counter for loops
   reg  [15:0] count;     // MEASURE: counting now
   reg  [15:0] measured;  // MEASURE: the last finished measurement
+  reg         osr_is_crc;// 1 = the OSR holds CRC bits (sending them must not change the CRC)
 
   // ---- decoder: split the instruction into its fields ----
   wire [2:0] opcode    = instr[15:13];
@@ -73,7 +85,9 @@ module state_machine (
   wire       is_in     = (opcode == OP_IN);
   wire       is_out    = (opcode == OP_OUT);
   wire       is_pull   = (opcode == OP_PP) && (target == PP_PULL);
-  wire       is_push   = (opcode == OP_PP) && (target == PP_PUSH || target == PP_PUSH_MLO || target == PP_PUSH_MHI);
+  wire       is_push   = (opcode == OP_PP) && (target == PP_PUSH || target == PP_PUSH_MLO || target == PP_PUSH_MHI
+                                              || target == PP_PUSH_CLO || target == PP_PUSH_CHI);
+  wire       is_pull_crc = (opcode == OP_PP) && (target == PP_PULL_CLO || target == PP_PULL_CHI);
   wire       is_meas   = (opcode == OP_MEAS);
   wire       is_set    = (opcode == OP_SET);
 
@@ -106,8 +120,8 @@ module state_machine (
 
   output_shift u_osr (
       .clk(clk), .rst_n(rst_n), .msb_first(msb_first),
-      .load(pull),                  // PULL: take in the FIFO's front byte
-      .load_data(pull_data),
+      .load(pull || (execute && is_pull_crc)),   // PULL: the FIFO's front byte. PULL CRC: a CRC byte
+      .load_data(is_pull_crc ? (target == PP_PULL_CHI ? crc_value[15:8] : crc_value[7:0]) : pull_data),
       .shift(execute && is_out),    // OUT: step everyone right
       .out_bit(osr_bit)
   );
@@ -124,7 +138,21 @@ module state_machine (
   assign push      = execute && is_push;
   assign push_data = (target == PP_PUSH_MLO) ? measured[7:0]
                    : (target == PP_PUSH_MHI) ? measured[15:8]
+                   : (target == PP_PUSH_CLO) ? crc_value[7:0]
+                   : (target == PP_PUSH_CHI) ? crc_value[15:8]
                    : isr;
+
+  // ---- CRC: hand the unit every bit this machine sends (OUT) or reads (IN) ----
+  // While the OSR holds CRC bits (after PULL CRC), sending them must not change the CRC itself.
+  assign crc_feed    = crc_from_in ? (execute && is_in) : (execute && is_out && !osr_is_crc);
+  assign crc_bit     = crc_from_in ? pin_bit : osr_bit;
+  assign crc_restart = execute && is_set && target == DEST_CRC;
+  always @(posedge clk) begin
+    if (!rst_n || pull)
+      osr_is_crc <= 1'b0;
+    else if (execute && is_pull_crc)
+      osr_is_crc <= 1'b1;
+  end
 
   // ---- MEASURE pin p, v: count ticks while pin p == v; when it changes, keep the count ----
   // The count starts at 0 when the machine arrives at MEASURE and stops at 65535 (no wrap).

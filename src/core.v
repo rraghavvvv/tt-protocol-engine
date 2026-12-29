@@ -7,6 +7,7 @@
 //   state machines 0 and 1 (run from start0 / start1), each wired to the pins,
 //   and to the TX FIFO (PULL) and RX FIFO (PUSH) as the host chooses (register 8)
 //   pin unit: connects both machines to the 8 real pins (uio), with pin base + owner
+//   CRC unit: a checksum of the bits one machine sends or reads, formula set by the host
 //
 // Nothing is baked in: the host loads the programs, sets the clock divider and starts the machines.
 module core (
@@ -32,7 +33,9 @@ module core (
   wire [5:0]  start0, start1;
   wire [2:0]  base0, base1;
   wire [7:0]  owner;
-  wire [3:0]  smcfg;
+  wire [5:0]  smcfg;
+  wire [15:0] crc_poly, crc_init;
+  wire        host_crc_load;
   wire        host_tx_write;
   wire [7:0]  host_tx_data;
   wire        host_rx_read;
@@ -48,6 +51,9 @@ module core (
   wire [7:0]  sm0_push_data, sm1_push_data;
   wire [7:0]  tx_fifo_data, rx_fifo_data;
   wire        tx_fifo_empty, tx_fifo_full, rx_fifo_empty, rx_fifo_full;
+  wire [15:0] crc_value;
+  wire        sm0_crc_feed, sm0_crc_bit, sm0_crc_restart;
+  wire        sm1_crc_feed, sm1_crc_bit, sm1_crc_restart;
 
   host_if u_host (
       .clk(clk), .rst_n(rst_n),
@@ -55,6 +61,7 @@ module core (
       .prog_we(prog_we), .prog_addr(prog_addr), .prog_data(prog_data),
       .sm_enable(sm_enable), .divisor(divisor), .start0(start0), .start1(start1),
       .base0(base0), .base1(base1), .owner(owner), .smcfg(smcfg),
+      .crc_poly(crc_poly), .crc_init(crc_init), .crc_load(host_crc_load),
       .tx_write(host_tx_write), .tx_data(host_tx_data), .tx_full(tx_fifo_full),
       .rx_read(host_rx_read), .rx_data(rx_fifo_data), .rx_empty(rx_fifo_empty)
   );
@@ -85,7 +92,9 @@ module core (
       .pc(pc0), .instr(instr0),
       .pins_in(sm0_in), .pins_out(sm0_out), .pins_oe(sm0_oe),
       .pull_data(tx_fifo_data), .pull_empty(tx_to_sm1 ? 1'b1 : tx_fifo_empty), .pull(sm0_pull),
-      .push_data(sm0_push_data), .push_full(rx_from_sm1 ? 1'b1 : rx_fifo_full), .push(sm0_push)
+      .push_data(sm0_push_data), .push_full(rx_from_sm1 ? 1'b1 : rx_fifo_full), .push(sm0_push),
+      .crc_value(crc_value), .crc_from_in(smcfg[5]),
+      .crc_feed(sm0_crc_feed), .crc_bit(sm0_crc_bit), .crc_restart(sm0_crc_restart)
   );
 
   fifo u_rx_fifo (
@@ -109,7 +118,21 @@ module core (
       .pc(pc1), .instr(instr1),
       .pins_in(sm1_in), .pins_out(sm1_out), .pins_oe(sm1_oe),
       .pull_data(tx_fifo_data), .pull_empty(tx_to_sm1 ? tx_fifo_empty : 1'b1), .pull(sm1_pull),
-      .push_data(sm1_push_data), .push_full(rx_from_sm1 ? rx_fifo_full : 1'b1), .push(sm1_push)
+      .push_data(sm1_push_data), .push_full(rx_from_sm1 ? rx_fifo_full : 1'b1), .push(sm1_push),
+      .crc_value(crc_value), .crc_from_in(smcfg[5]),
+      .crc_feed(sm1_crc_feed), .crc_bit(sm1_crc_bit), .crc_restart(sm1_crc_restart)
+  );
+
+  // ---- CRC unit: fed by one machine (register 8, bit 4), stepping the same way that machine shifts ----
+  wire crc_from_sm1 = smcfg[4];
+  crc u_crc (
+      .clk(clk), .rst_n(rst_n),
+      .poly(crc_poly), .init(crc_init),
+      .load(host_crc_load || (crc_from_sm1 ? sm1_crc_restart : sm0_crc_restart)),
+      .msb_first(crc_from_sm1 ? smcfg[3] : smcfg[2]),
+      .feed(crc_from_sm1 ? sm1_crc_feed : sm0_crc_feed),
+      .bit_in(crc_from_sm1 ? sm1_crc_bit : sm0_crc_bit),
+      .value(crc_value)
   );
 
   pin_unit u_pins (

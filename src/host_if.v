@@ -17,6 +17,12 @@
 //            8 = machine setup: bit 0 = which machine PULLs from the TX FIFO (0 or 1)
 //                               bit 1 = which machine PUSHes into the RX FIFO (0 or 1)
 //                               bit 2 = machine 0 shifts biggest bit first, bit 3 = machine 1 does
+//                               bit 4 = which machine feeds the CRC unit (0 or 1)
+//                               bit 5 = the CRC takes the bits that machine reads with IN (1)
+//                                       or the bits it sends with OUT (0)
+//            9 = CRC polynomial low byte, 10 = CRC polynomial high byte
+//           11 = CRC start value low byte, 12 = CRC start value high byte
+//                (writing 11 or 12 also restarts the CRC from the start value)
 module host_if (
     input  wire        clk,
     input  wire        rst_n,
@@ -37,7 +43,11 @@ module host_if (
     output reg  [2:0]  base0,
     output reg  [2:0]  base1,
     output reg  [7:0]  owner,
-    output reg  [3:0]  smcfg,
+    output reg  [5:0]  smcfg,
+    // CRC unit settings
+    output reg  [15:0] crc_poly,
+    output reg  [15:0] crc_init,
+    output reg         crc_load,      // 1 for one clock: restart the CRC from crc_init
     // TX FIFO write side
     output reg         tx_write,
     output reg  [7:0]  tx_data,
@@ -119,13 +129,17 @@ module host_if (
       base0     <= 3'd0;
       base1     <= 3'd0;
       owner     <= 8'd0;
-      smcfg     <= 4'b0001;               // UART default: machine 1 sends, machine 0 receives
+      smcfg     <= 6'b000001;             // UART default: machine 1 sends, machine 0 receives
+      crc_poly  <= 16'd0;
+      crc_init  <= 16'd0;
+      crc_load  <= 1'b0;
       take_snapshot  <= 1'b0;
       rx_reply       <= 8'd0;
       rx_reply_valid <= 1'b0;
     end else begin
       prog_we  <= 1'b0;                          // one-clock pulses, unless set below
       tx_write <= 1'b0;
+      crc_load <= 1'b0;
 
       // one clock after a byte finishes in (or into) READ_RX, the FIFO has settled: snapshot it
       take_snapshot <= byte_valid && ((state == S_IDLE && byte_in == CMD_RX) || state == S_RX);
@@ -180,7 +194,11 @@ module host_if (
                 8'd5: base0          <= byte_in[2:0];
                 8'd6: base1          <= byte_in[2:0];
                 8'd7: owner          <= byte_in;
-                8'd8: smcfg          <= byte_in[3:0];
+                8'd8: smcfg          <= byte_in[5:0];
+                8'd9:  crc_poly[7:0]  <= byte_in;
+                8'd10: crc_poly[15:8] <= byte_in;
+                8'd11: begin crc_init[7:0]  <= byte_in; crc_load <= 1'b1; end
+                8'd12: begin crc_init[15:8] <= byte_in; crc_load <= 1'b1; end
                 default: ;                         // unknown register: ignore
               endcase
               phase <= 2'd0;

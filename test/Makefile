@@ -7,7 +7,7 @@ FST ?= -fst # Use more efficient FST format
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
 PROJECT_SOURCES = project.v core.v host_if.v spi_target.v sync2.v prog_mem.v state_machine.v \
-                  clk_div.v delay_counter.v program_counter.v output_shift.v input_shift.v fifo.v pin_unit.v
+                  clk_div.v delay_counter.v program_counter.v output_shift.v input_shift.v fifo.v pin_unit.v crc.v
 ifneq ($(GATES),yes)
 
 # RTL simulation:
