@@ -51,3 +51,9 @@
 - **Cause:** a machine whose CTRL bit is 0 is held in reset, but its delay counter still produced `execute` on every tick, so the instruction at its start line kept running. At power-up that line is unwritten: in RTL the instruction is X and Icarus treats `if (X)` as false, so ~3,500 X PUSH/PULL pulses were silently ignored. Real gates store the X in the FIFO's flip-flops, which breaks the FIFO. On silicon, memory powers up random, so a switched-off machine sitting on a PULL would eat the host's TX bytes.
 - **Fix:** the delay counter only gets ticks while the machine runs: `.tick(tick && rst_n && !stalled)`. New test `switched_off_machine_takes_nothing`: PULL at the start line, machine off, 4 bytes written → the TX FIFO must still be full (it was empty before the fix). Reproduced locally with IHP's cell models: before the fix the test failed at the same time as on GitHub (1174280 ns); after it, all gate-level tests pass.
 - **Lesson:** RTL simulation can hide X problems. Gate-level simulation is not a formality.
+
+## 10. A hand-encoded test program passed by accident (test bug, found by its own second case)
+- **Seen:** `jmp_pin_wait_with_timeout`: the "device answers in time" case passed, but the "device answers too late" case reported 99 instead of 0 (timeout).
+- **Cause:** line 42 was meant to be `JMP X--, 41` (`0x00A9`) but was typed as `0x0029` = `JMP 41`. X never counted down, so the "timeout" loop waited forever. The first case still passed, because waiting forever also catches a device that answers quickly.
+- **Fix:** `0x00A9`; every word of the new programs checked against a small Python encoder; a 200 us pause so the late device has finished before the "no device" case.
+- **Lesson:** a branch needs a test for BOTH outcomes. Hand-encoding machine code is error-prone: this is why the assembler (`tools/asm.py`) exists.

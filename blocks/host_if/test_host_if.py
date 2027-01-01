@@ -150,3 +150,15 @@ async def crc_registers(dut):
     dut._log.info(f"crc_poly={poly:#06x} crc_init={init:#06x} smcfg={smcfg:06b} restarts={loads}")
     assert (poly, init, smcfg) == (0xA001, 0xEEFF, 0b11_0001)
     assert loads == 2, f"each start-value write should restart the CRC once, saw {loads}"
+
+
+@cocotb.test()
+async def jmp_pins_register(dut):
+    """Register 13 holds both machines' JMP pins: bits 2-0 machine 0, bits 5-3 machine 1. Reset = 0."""
+    host, chip = await start(dut)
+    assert int(dut.jmp_pins.value) == 0, "after reset both JMP pins are pin 0"
+    await command(host, WRITE_REG, 13, 0b101_011)                      # machine 1: pin 5, machine 0: pin 3
+    await ClockCycles(dut.clk, 5)
+    got = int(dut.jmp_pins.value)
+    dut._log.info(f"jmp_pins = {got:06b}: machine 0 -> pin {got & 7}, machine 1 -> pin {got >> 3}")
+    assert got == 0b101_011

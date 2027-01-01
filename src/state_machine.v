@@ -16,6 +16,7 @@ module state_machine (
     input  wire        tick,         // from the shared clock divider
     input  wire [5:0]  start_addr,   // the line this machine's program starts on
     input  wire        msb_first,    // shift order for OUT and IN: 0 = bit 0 first (UART), 1 = bit 7 first (SPI, I2C)
+    input  wire [2:0]  jmp_pin,      // the pin that JMP PIN / JMP !PIN look at (0-7, relative)
     output wire [5:0]  pc,           // which line it wants...
     input  wire [15:0] instr,        // ...and the instruction on that line
     input  wire [7:0]  pins_in,      // the 8 pins as they are now (read by WAIT and IN)
@@ -54,7 +55,9 @@ module state_machine (
   localparam OUT_PINDIRS  = 3'b001;
   localparam COND_ALWAYS  = 3'b000;  // JMP's condition, bits [9:7]
   localparam COND_X_DEC   = 3'b001;  //   X != 0 (then X = X - 1)
+  localparam COND_PIN     = 3'b010;  //   the JMP pin is 1
   localparam COND_TX_DATA = 3'b011;  //   the TX FIFO has a byte waiting (a PULL would not wait)
+  localparam COND_NOT_PIN = 3'b100;  //   the JMP pin is 0
   localparam PP_PULL      = 3'b000;  // PUSH/PULL's choice, bits [9:7]
   localparam PP_PUSH      = 3'b001;  //   push the ISR
   localparam PP_PUSH_MLO  = 3'b010;  //   push the last MEASURE result, low byte
@@ -94,9 +97,12 @@ module state_machine (
   wire pin_bit = pins_in[pin_sel];     // the pin that WAIT and IN look at
 
   // ---- jump decision ----
+  wire jmp_pin_bit = pins_in[jmp_pin];
   wire jump_taken = is_jmp && ((target == COND_ALWAYS) ||
                                (target == COND_X_DEC   && x != 8'd0) ||
-                               (target == COND_TX_DATA && !pull_empty));
+                               (target == COND_PIN     && jmp_pin_bit) ||
+                               (target == COND_TX_DATA && !pull_empty) ||
+                               (target == COND_NOT_PIN && !jmp_pin_bit));
 
   // ---- stall: freeze this instruction until it is allowed to happen ----
   wire stalled = (is_wait && (pin_bit != instr[0]))     // WAIT: pin not there yet

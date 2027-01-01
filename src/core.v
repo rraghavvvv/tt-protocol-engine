@@ -36,6 +36,7 @@ module core (
   wire [5:0]  smcfg;
   wire [15:0] crc_poly, crc_init;
   wire        host_crc_load;
+  wire [5:0]  jmp_pins;
   wire        host_tx_write;
   wire [7:0]  host_tx_data;
   wire        host_rx_read;
@@ -61,7 +62,7 @@ module core (
       .prog_we(prog_we), .prog_addr(prog_addr), .prog_data(prog_data),
       .sm_enable(sm_enable), .divisor(divisor), .start0(start0), .start1(start1),
       .base0(base0), .base1(base1), .owner(owner), .smcfg(smcfg),
-      .crc_poly(crc_poly), .crc_init(crc_init), .crc_load(host_crc_load),
+      .crc_poly(crc_poly), .crc_init(crc_init), .crc_load(host_crc_load), .jmp_pins(jmp_pins),
       .tx_write(host_tx_write), .tx_data(host_tx_data), .tx_full(tx_fifo_full),
       .rx_read(host_rx_read), .rx_data(rx_fifo_data), .rx_empty(rx_fifo_empty)
   );
@@ -88,7 +89,7 @@ module core (
   // so it always starts cleanly from its start line.
   state_machine u_sm0 (
       .clk(clk), .rst_n(rst_n && sm_enable[0]), .tick(tick), .start_addr(start0),
-      .msb_first(smcfg[2]),
+      .msb_first(smcfg[2]), .jmp_pin(jmp_pins[2:0]),
       .pc(pc0), .instr(instr0),
       .pins_in(sm0_in), .pins_out(sm0_out), .pins_oe(sm0_oe),
       .pull_data(tx_fifo_data), .pull_empty(tx_to_sm1 ? 1'b1 : tx_fifo_empty), .pull(sm0_pull),
@@ -114,7 +115,7 @@ module core (
 
   state_machine u_sm1 (
       .clk(clk), .rst_n(rst_n && sm_enable[1]), .tick(tick), .start_addr(start1),
-      .msb_first(smcfg[3]),
+      .msb_first(smcfg[3]), .jmp_pin(jmp_pins[5:3]),
       .pc(pc1), .instr(instr1),
       .pins_in(sm1_in), .pins_out(sm1_out), .pins_oe(sm1_oe),
       .pull_data(tx_fifo_data), .pull_empty(tx_to_sm1 ? tx_fifo_empty : 1'b1), .pull(sm1_pull),

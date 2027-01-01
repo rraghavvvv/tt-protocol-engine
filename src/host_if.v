@@ -23,6 +23,7 @@
 //            9 = CRC polynomial low byte, 10 = CRC polynomial high byte
 //           11 = CRC start value low byte, 12 = CRC start value high byte
 //                (writing 11 or 12 also restarts the CRC from the start value)
+//           13 = JMP pins: bits 2-0 = machine 0's JMP pin, bits 5-3 = machine 1's (for JMP PIN / JMP !PIN)
 module host_if (
     input  wire        clk,
     input  wire        rst_n,
@@ -48,6 +49,7 @@ module host_if (
     output reg  [15:0] crc_poly,
     output reg  [15:0] crc_init,
     output reg         crc_load,      // 1 for one clock: restart the CRC from crc_init
+    output reg  [5:0]  jmp_pins,      // each machine's JMP pin
     // TX FIFO write side
     output reg         tx_write,
     output reg  [7:0]  tx_data,
@@ -133,6 +135,7 @@ module host_if (
       crc_poly  <= 16'd0;
       crc_init  <= 16'd0;
       crc_load  <= 1'b0;
+      jmp_pins  <= 6'd0;
       take_snapshot  <= 1'b0;
       rx_reply       <= 8'd0;
       rx_reply_valid <= 1'b0;
@@ -199,6 +202,7 @@ module host_if (
                 8'd10: crc_poly[15:8] <= byte_in;
                 8'd11: begin crc_init[7:0]  <= byte_in; crc_load <= 1'b1; end
                 8'd12: begin crc_init[15:8] <= byte_in; crc_load <= 1'b1; end
+                8'd13: jmp_pins       <= byte_in[5:0];
                 default: ;                         // unknown register: ignore
               endcase
               phase <= 2'd0;

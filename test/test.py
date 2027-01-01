@@ -9,7 +9,7 @@ import os
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, FallingEdge, with_timeout
+from cocotb.triggers import ClockCycles, FallingEdge, Timer, with_timeout
 from cocotbext.spi import SpiBus, SpiConfig, SpiMaster
 from cocotbext.spi.devices.generic import SpiSlaveLoopback
 from cocotbext.i2c import I2cMemory
@@ -19,7 +19,7 @@ GATE_LEVEL = os.environ.get("GATES") == "yes"     # long tests are skipped on th
 
 WRITE_PROG, WRITE_REG, WRITE_TX, READ_RX, STATUS = 0x01, 0x02, 0x03, 0x04, 0x05
 CTRL, DIV_LO, DIV_HI, START0, START1, BASE0, BASE1, OWNER, SMCFG = range(9)   # register numbers
-CRC_POLY_LO, CRC_POLY_HI, CRC_INIT_LO, CRC_INIT_HI = range(9, 13)
+CRC_POLY_LO, CRC_POLY_HI, CRC_INIT_LO, CRC_INIT_HI, JMP_PINS = range(9, 14)
 
 # The UART programs, as machine code. The chip starts empty; the host loads these.
 RECEIVE = [0x2000, 0xDC87, 0x0803, 0x4001, 0x1883, 0x8080, 0x0000]           # lines 0-6, pin 0 = rx
@@ -421,6 +421,76 @@ async def spi_message_crc(dut):
     hi, lo = await read_rx(host, 2)
     dut._log.info(f"SPI message '123456789': chip's CRC-16/XMODEM = {hi << 8 | lo:#06x} (published 0x31c3)")
     assert hi << 8 | lo == 0x31C3
+
+
+# JMP PIN: a program can now BRANCH on what it reads. Two small programs on machine 0.
+# 1) A wire made of software: real pin 1 copies real pin 0, forever.
+FOLLOW = [0xC211,   # 49: SET pindir 1, 1      drive pin 1
+          0x0135,   # 50: JMP PIN, 53          the JMP pin (pin 0) is 1? go to 53
+          0xC190,   # 51: SET pin 1, 0         no: pin 1 = 0
+          0x0032,   # 52: JMP 50
+          0xC191,   # 53: SET pin 1, 1         yes: pin 1 = 1
+          0x0032]   # 54: JMP 50
+
+
+@cocotb.test()
+async def jmp_pin_follows_a_pin(dut):
+    """JMP PIN branches on the JMP pin: the program makes pin 1 follow pin 0 (a wire made of software)."""
+    host = await start(dut)
+    await command(host, WRITE_PROG, 49, *words_to_bytes(FOLLOW))
+    await command(host, WRITE_REG, DIV_LO, 1, DIV_HI, 0, START0, 49, BASE0, 0, OWNER, 0, JMP_PINS, 0)
+    await command(host, WRITE_REG, CTRL, 0b01)
+    pattern = [0, 1, 1, 0, 1, 0, 0, 1]
+    for level in pattern:
+        dut.ext0.value = level
+        await ClockCycles(dut.clk, 12)                      # 2 synchronizer clocks + a few instructions
+        assert int(dut.p1.value) == level, f"pin 1 should copy pin 0 ({level})"
+    dut._log.info(f"pin 1 followed pin 0 through {pattern}")
+
+
+# 2) WAIT with a timeout (what 1-Wire, I2C and many sensors need): wait up to ~42 ticks for a
+#    device to pull pin 0 low. If it does, MEASURE its pulse and report the width; if not, report 0.
+ANSWER_OR_TIMEOUT = [0xC094,   # 40: SET X, 20             up to 21 tries
+                     0x022C,   # 41: JMP !PIN, 44          pin 0 low? the device answered
+                     0x00A9,   # 42: JMP X--, 41           no: try again (2 ticks per try)
+                     0x002F,   # 43: JMP 47                out of tries: timeout
+                     0xE000,   # 44: MEASURE pin 0, 0      time the answer pulse
+                     0x8100,   # 45: PUSH MLO              its width -> host
+                     0x002E,   # 46: JMP 46
+                     0x8080,   # 47: PUSH                  timeout: the empty ISR = 0 -> host
+                     0x0030]   # 48: JMP 48
+
+
+async def answer_or_timeout(dut, host, answer_after_us, pulse_us):
+    await command(host, WRITE_REG, CTRL, 0)
+    await command(host, WRITE_PROG, 40, *words_to_bytes(ANSWER_OR_TIMEOUT))
+    await command(host, WRITE_REG, DIV_LO, 50, DIV_HI, 0, START0, 40, BASE0, 0, OWNER, 0, JMP_PINS, 0)
+    await command(host, WRITE_REG, CTRL, 0b01)              # 1 tick = 1 us from here
+
+    async def device():
+        await Timer(answer_after_us, unit="us")
+        dut.ext0.value = 0
+        await Timer(pulse_us, unit="us")
+        dut.ext0.value = 1
+    if answer_after_us is not None:
+        cocotb.start_soon(device())
+    return (await read_rx(host, 1))[0]
+
+
+@cocotb.test()
+async def jmp_pin_wait_with_timeout(dut):
+    """JMP !PIN in a loop = WAIT with a timeout: an answer is timed, no answer reports 0."""
+    host = await start(dut)
+    width = await answer_or_timeout(dut, host, answer_after_us=20, pulse_us=100)
+    dut._log.info(f"device answered after 20 us with a 100 us pulse: chip measured {width} ticks")
+    assert 95 <= width <= 101, f"the 100 us pulse should measure about 100 ticks, got {width}"
+    late = await answer_or_timeout(dut, host, answer_after_us=80, pulse_us=100)
+    dut._log.info(f"device answered after 80 us (too late): chip reported {late}")
+    assert late == 0, "an answer after the timeout must be reported as 0"
+    await Timer(200, unit="us")                             # let the late device's pulse end first
+    none = await answer_or_timeout(dut, host, answer_after_us=None, pulse_us=0)
+    dut._log.info(f"no device at all: chip reported {none}")
+    assert none == 0, "no answer must be reported as 0"
 
 
 @cocotb.test(skip=GATE_LEVEL)
