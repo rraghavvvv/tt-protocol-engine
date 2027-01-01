@@ -48,7 +48,7 @@ pinout:
 
   # Outputs
   uo[0]: "SPI MISO (host)"
-  uo[1]: ""
+  uo[1]: "IRQ: data waiting (host)"
   uo[2]: ""
   uo[3]: ""
   uo[4]: ""

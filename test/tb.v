@@ -41,6 +41,7 @@ module tb ();
   wire p4 = line[4], p5 = line[5], p6 = line[6], p7 = line[7];
 
   assign miso = uo_out[0];
+  wire irq = uo_out[1];
 
   tt_um_rraghavvvv_protoeng user_project (
       .ui_in  (ui_in),    // Dedicated inputs

@@ -9,7 +9,7 @@ import os
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, FallingEdge, Timer, with_timeout
+from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer, with_timeout
 from cocotbext.spi import SpiBus, SpiConfig, SpiMaster
 from cocotbext.spi.devices.generic import SpiSlaveLoopback
 from cocotbext.i2c import I2cMemory
@@ -492,6 +492,21 @@ async def jmp_pin_wait_with_timeout(dut):
     dut._log.info(f"no device at all: chip reported {none}")
     assert none == 0, "no answer must be reported as 0"
 
+@cocotb.test()
+async def irq_says_data_is_waiting(dut):
+    """The IRQ pin (uo_out[1]) goes to 1 as soon as a received byte waits in the RX FIFO, and back to 0
+    once the host has read it. The host waits on the pin instead of asking with STATUS again and again."""
+    host = await start(dut)
+    assert int(dut.irq.value) == 0, "after reset nothing is waiting"
+    await load_uart(host, divisor=54)
+    sender = UartSource(dut.ext0, baud=115200, bits=8)
+    await sender.write(b"Z")
+    await with_timeout(RisingEdge(dut.irq), 200, "us")        # no polling: just wait for the pin
+    got = (await command(host, READ_RX, 0))[1]
+    await ClockCycles(dut.clk, 5)
+    dut._log.info(f"IRQ went high, host read {bytes([got])!r}, IRQ is now {int(dut.irq.value)}")
+    assert got == ord("Z")
+    assert int(dut.irq.value) == 0, "after the host read the only byte, IRQ must go back to 0"
 
 @cocotb.test(skip=GATE_LEVEL)
 async def echo_back_to_back(dut):

@@ -18,6 +18,7 @@ module core (
     input  wire mosi,
     input  wire cs_n,
     output wire miso,
+    output wire irq,              // 1 = the RX FIFO has data for the host (so it needn't keep asking)
     // the 8 protocol pins
     input  wire [7:0] uio_in,
     output wire [7:0] uio_out,
@@ -135,6 +136,8 @@ module core (
       .bit_in(crc_from_sm1 ? sm1_crc_bit : sm0_crc_bit),
       .value(crc_value)
   );
+
+  assign irq = !rx_fifo_empty;
 
   pin_unit u_pins (
       .clk(clk), .rst_n(rst_n),

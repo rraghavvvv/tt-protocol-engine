@@ -9,7 +9,7 @@
 //
 //   ui_in[0]  = SPI sclk  (from the host)       uo_out[0] = SPI miso (to the host)
 //   ui_in[1]  = SPI mosi  (from the host)
-//   ui_in[2]  = SPI cs_n  (from the host)
+//   ui_in[2]  = SPI cs_n  (from the host)       uo_out[1] = IRQ: 1 = data waiting in the RX FIFO
 //   uio[7:0]  = the 8 protocol pins: the programs choose what each one does
 //               (input, output or open drain) and which state machine uses it
 module tt_um_rraghavvvv_protoeng (
@@ -30,13 +30,14 @@ module tt_um_rraghavvvv_protoeng (
       .mosi(ui_in[1]),
       .cs_n(ui_in[2]),
       .miso(uo_out[0]),
+      .irq (uo_out[1]),
       .uio_in (uio_in),
       .uio_out(uio_out),
       .uio_oe (uio_oe)
   );
 
   // All output pins must be assigned. If not used, assign to 0.
-  assign uo_out[7:1] = 7'b0;
+  assign uo_out[7:2] = 6'b0;
 
   // List all unused inputs to prevent warnings
   wire _unused = &{ena, ui_in[7:3], 1'b0};
